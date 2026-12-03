@@ -1,0 +1,9 @@
+uint8 LAND_IN_PLACE=0
+uint8 RETURN_TO_HOME_AND_LAND=1
+
+uint8 command
+float32 timeout_sec
+---
+bool success
+string message
+

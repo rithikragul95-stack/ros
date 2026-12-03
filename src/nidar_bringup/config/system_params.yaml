@@ -1,0 +1,121 @@
+# Centralized configuration for all NIDAR ROS 2 Lyrical nodes
+/**:
+  ros__parameters:
+    mock_mode: false
+    map_frame: "map"
+    odom_frame: "odom"
+    base_footprint_frame: "base_footprint"
+    base_link_frame: "base_link"
+
+lidar_driver_node:
+  ros__parameters:
+    port: "/dev/ydlidar"
+    baudrate: 230400
+    frame_id: "lidar_link"
+    scan_frequency_hz: 10.0
+    range_min_m: 0.18
+    range_max_m: 12.0
+    blind_sectors_deg: [] # Optional [start_deg, end_deg] pairs for frame struts
+
+camera_driver_node:
+  ros__parameters:
+    device_index: 0
+    device_path: "/dev/video0"
+    frame_id: "camera_optical_frame"
+    tv_standard: "PAL" # PAL (720x576@25) or NTSC (720x480@30) for CVBS-to-USB
+    width: 720
+    height: 576
+    fps: 25.0
+    deinterlace: true
+    hfov_deg: 110.0 # Caddx Ratel 2 wide lens horizontal FOV
+
+thermal_driver_node:
+  ros__parameters:
+    sensor_type: "mlx90640" # mlx90640 or lepton
+    i2c_bus: 1
+    i2c_address: 0x33
+    frame_id: "thermal_optical_frame"
+    width: 32
+    height: 24
+    fps: 8.0
+    hfov_deg: 55.0
+
+mavros_bridge_node:
+  ros__parameters:
+    target_altitude_m: 1.2
+    setpoint_rate_hz: 20.0
+    cmd_vel_timeout_sec: 0.5
+    # 6S 10000mAh 25C LiPo thresholds (25.2V full / 22.2V nominal)
+    battery_cells: 6
+    battery_capacity_mah: 10000.0
+    battery_warn_voltage: 21.6 # 3.60 V/cell -> SAFE_COMPLETE (RTL_AND_LAND)
+    battery_crit_voltage: 20.7 # 3.45 V/cell -> immediate LAND_IN_PLACE
+    battery_warn_percent: 20.0
+    battery_crit_percent: 12.0
+
+state_estimator_node:
+  ros__parameters:
+    publish_rate_hz: 30.0
+    use_lidar_odom: true
+    use_optical_flow: true # Matek 3901-L0X via MAVROS2
+    use_rangefinder_z: true # Matek 3901-L0X LiDAR rangefinder
+    min_altitude_m: 0.05
+    max_altitude_m: 5.0
+
+survivor_detector_node:
+  ros__parameters:
+    hailo_hef_path: "/opt/nidar/models/yolov8n_survivor.hef"
+    rgb_conf_threshold: 0.50
+    thermal_min_human_c: 30.0
+    thermal_max_human_c: 42.0
+    thermal_boost_weight: 0.30
+    fused_conf_threshold: 0.55
+    require_thermal_for_confirm: false
+
+survivor_localizer_node:
+  ros__parameters:
+    dedup_radius_m: 1.5
+    min_observations_to_confirm: 3
+    max_survivors: 6
+    log_dir: "logs"
+
+navigator_node:
+  ros__parameters:
+    control_rate_hz: 20.0
+    max_linear_vel_mps: 0.60
+    max_lateral_vel_mps: 0.35
+    max_vertical_vel_mps: 0.30
+    max_angular_vel_rps: 0.80
+    robot_radius_m: 0.38
+    inflation_radius_m: 0.55
+    min_obstacle_clearance_m: 0.45
+    goal_tolerance_m: 0.35
+    cruise_altitude_m: 1.2
+
+frontier_explorer_node:
+  ros__parameters:
+    min_frontier_cells: 6
+    distance_weight: 1.0
+    gain_weight: 0.15
+    blacklist_radius_m: 0.8
+
+mission_manager_node:
+  ros__parameters:
+    auto_start_after_ready: false
+    init_timeout_sec: 30.0
+    takeoff_altitude_m: 1.2
+    takeoff_timeout_sec: 20.0
+    max_survivors: 6
+    max_mission_duration_sec: 600.0
+    inspect_hover_sec: 2.0
+    completion_behavior: "RTL_AND_LAND" # RTL_AND_LAND or LAND_IN_PLACE
+    maps_dir: "maps"
+    logs_dir: "logs"
+
+gcs_bridge_node:
+  ros__parameters:
+    ws_host: "0.0.0.0"
+    ws_port: 8765
+    telemetry_rate_hz: 5.0
+    map_publish_rate_hz: 1.0
+

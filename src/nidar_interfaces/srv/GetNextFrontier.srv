@@ -1,0 +1,9 @@
+geometry_msgs/PoseStamped current_pose
+geometry_msgs/Point[] blacklist
+---
+bool found
+bool area_exhausted
+geometry_msgs/PoseStamped target_pose
+float32 information_gain
+string status_message
+

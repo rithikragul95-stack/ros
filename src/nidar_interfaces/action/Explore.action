@@ -1,0 +1,25 @@
+# Autonomous frontier exploration task
+# Coordinates in "map" frame (meters, REP-103 ENU)
+
+# Goal
+float32 max_duration_sec
+uint8 target_survivor_quota
+geometry_msgs/Point[] blacklist
+---
+# Result
+uint8 AREA_EXHAUSTED=0
+uint8 QUOTA_REACHED=1
+uint8 PREEMPTED=2
+uint8 TIMEOUT=3
+uint8 FAILSAFE=4
+
+bool success
+uint8 reason_code
+uint32 frontiers_visited
+string message
+---
+# Feedback
+geometry_msgs/PoseStamped current_goal
+float32 coverage_percent
+uint32 remaining_frontiers
+

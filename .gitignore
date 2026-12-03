@@ -1,0 +1,34 @@
+# ROS 2 colcon workspace artifacts
+build/
+install/
+log/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Generated runtime maps & mission logs
+maps/*.pgm
+maps/*.yaml
+logs/*.json
+logs/*.csv
+logs/*.log
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+secrets.yaml
+credentials.json
+*.pem
+*.key
+
