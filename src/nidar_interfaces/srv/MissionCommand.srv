@@ -1,0 +1,19 @@
+# Operator / GCS mission command semantics
+# START (0): Transition READY -> TAKEOFF and begin autonomous search
+# PAUSE (1): Hold hover in place and cancel active navigation goal
+# RESUME (2): Resume exploration from PAUSE
+# ABORT (3): Abort mission immediately and land safely in place
+# RETURN_HOME (4): Cancel search, navigate back to map origin (0,0), and land
+# EMERGENCY_LAND (5): Immediate vertical descent and disarm
+
+uint8 START=0
+uint8 PAUSE=1
+uint8 RESUME=2
+uint8 ABORT=3
+uint8 RETURN_HOME=4
+uint8 EMERGENCY_LAND=5
+
+uint8 command
+---
+bool accepted
+string message

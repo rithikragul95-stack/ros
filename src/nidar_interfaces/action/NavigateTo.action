@@ -1,0 +1,24 @@
+# Obstacle-aware navigation to a target pose in the "map" frame
+# Distances in meters; target_pose.header.frame_id must be "map"
+
+# Goal
+geometry_msgs/PoseStamped target_pose
+float32 goal_tolerance_m
+bool allow_replan
+---
+# Result
+uint8 REACHED=0
+uint8 BLOCKED=1
+uint8 PREEMPTED=2
+uint8 TIMEOUT=3
+uint8 FAILSAFE=4
+
+bool success
+uint8 reason_code
+string message
+---
+# Feedback
+geometry_msgs/PoseStamped current_pose
+float32 distance_remaining_m
+float32 min_obstacle_distance_m
+

@@ -1,0 +1,9 @@
+# timeout_sec bounds FCU mode, arming, and takeoff-command acknowledgement.
+# success means GUIDED/armed were verified and the FCU accepted takeoff;
+# altitude completion must be verified by the mission manager from telemetry.
+float32 target_altitude_m
+float32 timeout_sec
+---
+bool success
+string message
+
