@@ -1,6 +1,7 @@
 """Indoor state estimator fusing 2D LiDAR scan matching, Matek 3901-L0X flow/range, and IMU."""
 
 import math
+import time
 from typing import List, Optional, Tuple
 
 from geometry_msgs.msg import PoseStamped, TransformStamped
@@ -18,6 +19,20 @@ try:
     HAS_FLOW_MSG = True
 except ImportError:
     HAS_FLOW_MSG = False
+
+
+def _normalize_quaternion(
+    x: float, y: float, z: float, w: float
+) -> Optional[Tuple[float, float, float, float]]:
+    """Return normalized (x, y, z, w) if finite and nonzero, else None."""
+    values = (x, y, z, w)
+    if not all(math.isfinite(v) for v in values):
+        return None
+    norm_sq = sum(v * v for v in values)
+    if not math.isfinite(norm_sq) or norm_sq < 1e-12:
+        return None
+    norm = math.sqrt(norm_sq)
+    return (x / norm, y / norm, z / norm, w / norm)
 
 
 def _rpy_from_quat(x: float, y: float, z: float, w: float) -> Tuple[float, float, float]:
@@ -45,7 +60,7 @@ def _quat_from_rpy(roll: float, pitch: float, yaw: float) -> Tuple[float, float,
     return qx, qy, qz, qw
 
 
-def _scan_to_xy(scan: LaserScan, stride: int = 3) -> np.ndarray:
+def _scan_to_xy(scan: LaserScan, stride: int = 2) -> np.ndarray:
     ranges = np.asarray(scan.ranges, dtype=np.float32)
     angles = scan.angle_min + np.arange(len(ranges), dtype=np.float32) * scan.angle_increment
     mask = np.isfinite(ranges) & (ranges >= scan.range_min) & (ranges <= scan.range_max)
@@ -58,16 +73,20 @@ def icp_2d_delta(
     curr_pts: np.ndarray,
     dyaw_prior: float,
     max_iters: int = 8,
-    max_corr_dist: float = 0.45,
+    max_corr_dist: float = 0.22,
+    dx_prior: float = 0.0,
+    dy_prior: float = 0.0,
 ) -> Tuple[float, float, float, bool]:
     """Estimate planar displacement (dx, dy, dyaw, valid) between consecutive 2D scans."""
     if len(prev_pts) < 12 or len(curr_pts) < 12:
-        return 0.0, 0.0, dyaw_prior, False
+        return dx_prior, dy_prior, dyaw_prior, False
 
     c, s = math.cos(dyaw_prior), math.sin(dyaw_prior)
     rot = np.array([[c, -s], [s, c]], dtype=np.float32)
     p = (curr_pts @ rot.T).copy()
-    tx, ty = 0.0, 0.0
+    p[:, 0] += float(dx_prior)
+    p[:, 1] += float(dy_prior)
+    tx, ty = float(dx_prior), float(dy_prior)
     matched = False
 
     for _ in range(max_iters):
@@ -140,6 +159,9 @@ class StateEstimatorNode(Node):
         self._prev_scan_pts: Optional[np.ndarray] = None
         self._last_scan_time = None
         self._lidar_matched_recently = False
+        self._flow_dx_odom = 0.0
+        self._flow_dy_odom = 0.0
+        self._last_flow_monotonic: Optional[float] = None
 
         self.create_subscription(LaserScan, "/scan", self._scan_cb, qos_profile_sensor_data)
         self.create_subscription(Imu, "/mavros/imu/data", self._imu_cb, qos_profile_sensor_data)
@@ -159,55 +181,118 @@ class StateEstimatorNode(Node):
 
     def _imu_cb(self, msg: Imu) -> None:
         q = msg.orientation
-        self._roll, self._pitch, self._yaw = _rpy_from_quat(q.x, q.y, q.z, q.w)
+        normalized = _normalize_quaternion(q.x, q.y, q.z, q.w)
+        if normalized is None:
+            return
+        kinematics = (
+            msg.angular_velocity.x,
+            msg.angular_velocity.y,
+            msg.angular_velocity.z,
+            msg.linear_acceleration.x,
+            msg.linear_acceleration.y,
+            msg.linear_acceleration.z,
+        )
+        if not all(math.isfinite(v) for v in kinematics):
+            return
+        self._roll, self._pitch, self._yaw = _rpy_from_quat(*normalized)
         self._wz = float(msg.angular_velocity.z)
 
     def _range_cb(self, msg: Range) -> None:
         if not self._use_range_z:
             return
-        if math.isfinite(msg.range):
-            z = float(msg.range)
-            if self._min_z <= z <= self._max_z:
-                self._z = z
+        if not math.isfinite(msg.range):
+            return
+        z = float(msg.range)
+        if (
+            math.isfinite(msg.min_range)
+            and math.isfinite(msg.max_range)
+            and msg.max_range > msg.min_range
+            and not (msg.min_range <= z <= msg.max_range)
+        ):
+            return
+        if self._min_z <= z <= self._max_z:
+            self._z = z
 
     def _flow_cb(self, msg) -> None:
         if not self._use_flow:
             return
         if msg.integration_time_us <= 0 or msg.quality < 40:
             return
+        if not (
+            math.isfinite(msg.integrated_x)
+            and math.isfinite(msg.integrated_y)
+            and math.isfinite(msg.distance)
+        ):
+            return
         dt = msg.integration_time_us / 1e6
         dist = max(0.08, float(msg.distance) if msg.distance > 0.05 else self._z)
         vx_b = (float(msg.integrated_x) * dist) / dt
         vy_b = (float(msg.integrated_y) * dist) / dt
+        if not (math.isfinite(vx_b) and math.isfinite(vy_b)):
+            return
         self._vx = 0.6 * self._vx + 0.4 * vx_b
         self._vy = 0.6 * self._vy + 0.4 * vy_b
-        # Fallback dead-reckoning if LiDAR scan matching is unavailable or feature-starved
-        if not self._lidar_matched_recently:
-            c_y, s_y = math.cos(self._yaw), math.sin(self._yaw)
-            self._x += (vx_b * c_y - vy_b * s_y) * dt
-            self._y += (vx_b * s_y + vy_b * c_y) * dt
+        c_y, s_y = math.cos(self._yaw), math.sin(self._yaw)
+        dx_odom = (vx_b * c_y - vy_b * s_y) * dt
+        dy_odom = (vx_b * s_y + vy_b * c_y) * dt
+        self._last_flow_monotonic = time.monotonic()
+        if self._use_lidar and self._lidar_matched_recently:
+            self._flow_dx_odom += dx_odom
+            self._flow_dy_odom += dy_odom
+        else:
+            # Fallback dead-reckoning if LiDAR scan matching is unavailable or feature-starved
+            self._x += dx_odom
+            self._y += dy_odom
 
     def _scan_cb(self, msg: LaserScan) -> None:
         if not self._use_lidar:
             return
         pts = _scan_to_xy(msg)
         now = self.get_clock().now()
+        flow_fresh = (
+            self._use_flow
+            and self._last_flow_monotonic is not None
+            and (time.monotonic() - self._last_flow_monotonic) < 0.5
+        )
+        flow_dx_odom = self._flow_dx_odom
+        flow_dy_odom = self._flow_dy_odom
+        self._flow_dx_odom = 0.0
+        self._flow_dy_odom = 0.0
+
         if self._prev_scan_pts is not None and self._prev_yaw_for_scan is not None:
             dyaw = math.atan2(
                 math.sin(self._yaw - self._prev_yaw_for_scan),
                 math.cos(self._yaw - self._prev_yaw_for_scan),
             )
-            dx_prev, dy_prev, _, matched = icp_2d_delta(self._prev_scan_pts, pts, dyaw)
+            c = math.cos(self._prev_yaw_for_scan)
+            s = math.sin(self._prev_yaw_for_scan)
+            dx_prior = flow_dx_odom * c + flow_dy_odom * s if flow_fresh else 0.0
+            dy_prior = -flow_dx_odom * s + flow_dy_odom * c if flow_fresh else 0.0
+
+            dx_prev, dy_prev, _, matched = icp_2d_delta(
+                self._prev_scan_pts,
+                pts,
+                dyaw,
+                dx_prior=dx_prior,
+                dy_prior=dy_prior,
+            )
             self._lidar_matched_recently = matched
             if matched:
-                c = math.cos(self._prev_yaw_for_scan)
-                s = math.sin(self._prev_yaw_for_scan)
-                dx_odom = dx_prev * c - dy_prev * s
-                dy_odom = dx_prev * s + dy_prev * c
+                icp_dx_odom = dx_prev * c - dy_prev * s
+                icp_dy_odom = dx_prev * s + dy_prev * c
+                if flow_fresh:
+                    # Blend optical flow prior with ICP correction to prevent corridor wall-slip
+                    corr_x = max(-0.04, min(0.04, icp_dx_odom - flow_dx_odom))
+                    corr_y = max(-0.04, min(0.04, icp_dy_odom - flow_dy_odom))
+                    dx_odom = flow_dx_odom + 0.35 * corr_x
+                    dy_odom = flow_dy_odom + 0.35 * corr_y
+                else:
+                    dx_odom = icp_dx_odom
+                    dy_odom = icp_dy_odom
                 self._x += dx_odom
                 self._y += dy_odom
 
-                if self._last_scan_time is not None:
+                if self._last_scan_time is not None and not flow_fresh:
                     dt = max(1e-3, (now - self._last_scan_time).nanoseconds / 1e9)
                     c_cur, s_cur = math.cos(self._yaw), math.sin(self._yaw)
                     self._vx = (dx_odom * c_cur + dy_odom * s_cur) / dt

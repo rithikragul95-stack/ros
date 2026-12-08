@@ -29,6 +29,100 @@ def _quat_from_yaw(yaw: float):
     return (0.0, 0.0, math.sin(half), math.cos(half))
 
 
+def _yaw_from_quaternion(
+    x: float, y: float, z: float, w: float
+) -> Optional[float]:
+    """Extract ENU yaw from a finite, non-zero quaternion."""
+    values = (x, y, z, w)
+    if not all(math.isfinite(v) for v in values):
+        return None
+
+    norm_sq = sum(v * v for v in values)
+    if not math.isfinite(norm_sq) or norm_sq < 1e-12:
+        return None
+
+    norm = math.sqrt(norm_sq)
+    x, y, z, w = (v / norm for v in values)
+
+    yaw = math.atan2(
+        2.0 * (w * z + x * y),
+        1.0 - 2.0 * (y * y + z * z),
+    )
+    return yaw if math.isfinite(yaw) else None
+
+
+def _body_to_enu_velocity(
+    vx_body: float, vy_body: float, yaw: float
+) -> Tuple[float, float]:
+    """Convert body-FLU horizontal velocity to world-ENU."""
+    if not all(math.isfinite(v) for v in (vx_body, vy_body, yaw)):
+        raise ValueError("Body velocity and yaw must be finite")
+
+    c = math.cos(yaw)
+    s = math.sin(yaw)
+
+    return (
+        vx_body * c - vy_body * s,
+        vx_body * s + vy_body * c,
+    )
+
+
+def _body_twist_to_enu_twist(cmd: Twist, yaw: float) -> Twist:
+    """Convert a body-FLU Twist command to world-ENU for MAVROS LOCAL_NED."""
+    vx_enu, vy_enu = _body_to_enu_velocity(cmd.linear.x, cmd.linear.y, yaw)
+    vz = float(cmd.linear.z)
+    wz = float(cmd.angular.z)
+    if not (math.isfinite(vz) and math.isfinite(wz)):
+        raise ValueError("Vertical and angular velocities must be finite")
+
+    enu_cmd = Twist()
+    enu_cmd.linear.x = vx_enu
+    enu_cmd.linear.y = vy_enu
+    enu_cmd.linear.z = vz
+    enu_cmd.angular.z = wz
+    return enu_cmd
+
+
+def _validate_and_clamp_cmd_vel(
+    msg: Twist,
+    max_vx: float,
+    max_vy: float,
+    max_vz: float,
+    max_wz: float,
+) -> Tuple[Optional[Twist], bool, str]:
+    """Validate incoming body-FLU Twist values and clamp them to safety limits."""
+    values = (
+        msg.linear.x,
+        msg.linear.y,
+        msg.linear.z,
+        msg.angular.x,
+        msg.angular.y,
+        msg.angular.z,
+    )
+    if not all(math.isfinite(v) for v in values):
+        return None, False, "Non-finite velocity command rejected"
+
+    vx = max(-max_vx, min(max_vx, float(msg.linear.x)))
+    vy = max(-max_vy, min(max_vy, float(msg.linear.y)))
+    vz = max(-max_vz, min(max_vz, float(msg.linear.z)))
+    wz = max(-max_wz, min(max_wz, float(msg.angular.z)))
+    modified = (
+        vx != float(msg.linear.x)
+        or vy != float(msg.linear.y)
+        or vz != float(msg.linear.z)
+        or wz != float(msg.angular.z)
+        or float(msg.angular.x) != 0.0
+        or float(msg.angular.y) != 0.0
+    )
+
+    sanitized = Twist()
+    sanitized.linear.x = vx
+    sanitized.linear.y = vy
+    sanitized.linear.z = vz
+    sanitized.angular.z = wz
+    return sanitized, modified, ""
+
+
 def estimate_6s_lipo_percent(voltage: float) -> float:
     """Estimate remaining percentage for a 6S LiPo (19.8V empty to 25.2V full)."""
     if voltage <= 19.8:
@@ -56,6 +150,27 @@ def _navigation_command_is_stale(
     return now_sec - guided_session_started_sec > startup_grace_sec
 
 
+def _takeoff_climb_active(
+    takeoff_in_progress: bool,
+    armed: bool,
+    mode: str,
+    altitude_m: float,
+    target_altitude_m: float,
+    takeoff_deadline_sec: Optional[float],
+    now_sec: float,
+    last_command_sec: Optional[float],
+) -> bool:
+    """Return True while an accepted takeoff climb is actively ascending to target altitude."""
+    if not (takeoff_in_progress and armed and mode == "GUIDED"):
+        return False
+    if last_command_sec is not None:
+        return False
+    if takeoff_deadline_sec is not None and now_sec >= takeoff_deadline_sec:
+        return False
+    completion_alt = max(0.3, target_altitude_m - 0.15)
+    return not math.isfinite(altitude_m) or altitude_m < completion_alt
+
+
 def _stale_land_retry_allowed(
     attempts: int, max_attempts: int, deadline_sec: Optional[float], now_sec: float
 ) -> bool:
@@ -63,9 +178,35 @@ def _stale_land_retry_allowed(
 
 
 def _should_publish_velocity(
-    armed: bool, mode: str, fcu_connected: bool, stale: bool, failsafe_active: bool
+    armed: bool,
+    mode: str,
+    fcu_connected: bool,
+    stale: bool,
+    failsafe_active: bool,
+    yaw_valid: bool = True,
 ) -> bool:
-    return armed and mode == "GUIDED" and fcu_connected and not stale and not failsafe_active
+    return (
+        armed
+        and mode == "GUIDED"
+        and fcu_connected
+        and not stale
+        and not failsafe_active
+        and yaw_valid
+    )
+
+
+def _yaw_is_fresh(
+    current_yaw: Optional[float],
+    last_pose_monotonic: Optional[float],
+    now_sec: float,
+    timeout_sec: float,
+) -> bool:
+    if current_yaw is None or not math.isfinite(current_yaw):
+        return False
+    if last_pose_monotonic is None:
+        return False
+    age_sec = now_sec - last_pose_monotonic
+    return math.isfinite(age_sec) and 0.0 <= age_sec < timeout_sec
 
 
 def _valid_range_measurement(
@@ -116,6 +257,11 @@ class MavrosBridgeNode(Node):
         self.declare_parameter("stale_setpoint_land_max_attempts", 3)
         self.declare_parameter("stale_setpoint_land_timeout_sec", 6.0)
         self.declare_parameter("mavros_heartbeat_timeout_sec", 2.5)
+        self.declare_parameter("pose_timeout_sec", 1.5)
+        self.declare_parameter("max_linear_vel_mps", 0.60)
+        self.declare_parameter("max_lateral_vel_mps", 0.35)
+        self.declare_parameter("max_vertical_vel_mps", 0.30)
+        self.declare_parameter("max_angular_vel_rps", 0.80)
         self.declare_parameter("rangefinder_frame_id", "flow_rangefinder_link")
         self.declare_parameter("rangefinder_timeout_sec", 1.5)
         self.declare_parameter("rangefinder_vertical_altitude_valid", False)
@@ -142,6 +288,11 @@ class MavrosBridgeNode(Node):
             self.get_parameter("stale_setpoint_land_timeout_sec").value
         )
         self._hb_timeout = float(self.get_parameter("mavros_heartbeat_timeout_sec").value)
+        self._pose_timeout = float(self.get_parameter("pose_timeout_sec").value)
+        self._max_vx = float(self.get_parameter("max_linear_vel_mps").value)
+        self._max_vy = float(self.get_parameter("max_lateral_vel_mps").value)
+        self._max_vz = float(self.get_parameter("max_vertical_vel_mps").value)
+        self._max_wz = float(self.get_parameter("max_angular_vel_rps").value)
         self._rangefinder_frame_id = str(self.get_parameter("rangefinder_frame_id").value)
         self._rangefinder_timeout = float(
             self.get_parameter("rangefinder_timeout_sec").value
@@ -194,6 +345,7 @@ class MavrosBridgeNode(Node):
         self._altitude_m = 0.0
         self._range_distance_m = 0.0
         self._downward_alignment: Optional[float] = 1.0 if self._mock_mode else None
+        self._current_yaw: Optional[float] = 0.0 if self._mock_mode else None
         self._last_pose_orientation_monotonic = (
             time.monotonic() if self._mock_mode else None
         )
@@ -207,7 +359,11 @@ class MavrosBridgeNode(Node):
         self._last_battery_monotonic = time.monotonic() if self._mock_mode else None
         self._last_cmd_vel = Twist()
         self._last_cmd_time: Optional[float] = None
+        self._last_cmd_warn_monotonic: Optional[float] = None
         self._guided_session_started_at: Optional[float] = None
+        self._takeoff_in_progress = False
+        self._takeoff_target_alt = 0.0
+        self._takeoff_deadline: Optional[float] = None
         self._last_failsafe_land_attempt: Optional[float] = None
         self._velocity_failsafe_active = False
         self._failsafe_land_attempts = 0
@@ -216,11 +372,21 @@ class MavrosBridgeNode(Node):
         self._failsafe_land_fault = ""
         self._failsafe_land_fault_reported = False
         self._heartbeat_fault_reported = False
+        self._yaw_fault_reported = False
         self._command_lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
         bounded_positive = {
+            "setpoint_rate_hz": self._rate_hz,
+            "cmd_vel_timeout_sec": self._cmd_timeout,
             "cmd_vel_startup_grace_sec": self._cmd_startup_grace,
             "stale_setpoint_land_timeout_sec": self._failsafe_land_timeout,
+            "mavros_heartbeat_timeout_sec": self._hb_timeout,
+            "pose_timeout_sec": self._pose_timeout,
+            "max_linear_vel_mps": self._max_vx,
+            "max_lateral_vel_mps": self._max_vy,
+            "max_vertical_vel_mps": self._max_vz,
+            "max_angular_vel_rps": self._max_wz,
             "rangefinder_timeout_sec": self._rangefinder_timeout,
             "optical_flow_timeout_sec": self._flow_timeout,
             "battery_timeout_sec": self._battery_timeout,
@@ -347,8 +513,27 @@ class MavrosBridgeNode(Node):
         self.create_timer(0.5, self._publish_status_and_health, callback_group=self._cb_group)
 
     def _nav_cmd_cb(self, msg: Twist) -> None:
-        self._last_cmd_vel = msg
-        self._last_cmd_time = time.monotonic()
+        now_s = time.monotonic()
+        sanitized, clamped, reason = _validate_and_clamp_cmd_vel(
+            msg, self._max_vx, self._max_vy, self._max_vz, self._max_wz
+        )
+        if sanitized is None:
+            if (
+                self._last_cmd_warn_monotonic is None
+                or now_s - self._last_cmd_warn_monotonic >= 2.0
+            ):
+                self.get_logger().warning(f"Rejected invalid /nidar/nav/cmd_vel: {reason}")
+                self._last_cmd_warn_monotonic = now_s
+            return
+        if clamped and (
+            self._last_cmd_warn_monotonic is None
+            or now_s - self._last_cmd_warn_monotonic >= 2.0
+        ):
+            self.get_logger().warning("Clamped /nidar/nav/cmd_vel to flight bridge limits")
+            self._last_cmd_warn_monotonic = now_s
+        with self._state_lock:
+            self._last_cmd_vel = sanitized
+            self._last_cmd_time = now_s
 
     def _vision_pose_cb(self, msg: PoseStamped) -> None:
         self._vision_pose_pub.publish(msg)
@@ -371,10 +556,13 @@ class MavrosBridgeNode(Node):
             not was_guided_armed or self._guided_session_started_at is None
         ):
             self._guided_session_started_at = self._last_mavros_monotonic
-            self._last_cmd_time = None
-            self._last_cmd_vel = Twist()
+            with self._state_lock:
+                self._last_cmd_time = None
+                self._last_cmd_vel = Twist()
         elif not is_guided_armed:
             self._guided_session_started_at = None
+            self._takeoff_in_progress = False
+            self._takeoff_deadline = None
         if not self._armed:
             self._reset_stale_setpoint_failsafe()
 
@@ -412,19 +600,48 @@ class MavrosBridgeNode(Node):
             self._rangefinder_sequence += 1
 
     def _flow_cb(self, msg) -> None:
+        if (
+            msg.integration_time_us <= 0
+            or not math.isfinite(msg.integrated_x)
+            or not math.isfinite(msg.integrated_y)
+        ):
+            return
         self._last_flow_time = msg.header.stamp
         self._last_flow_monotonic = time.monotonic()
 
     def _local_pose_cb(self, msg: PoseStamped) -> None:
         orientation = msg.pose.orientation
-        self._downward_alignment = _downward_ray_alignment(
+        now_s = time.monotonic()
+        alignment = _downward_ray_alignment(
             orientation.x, orientation.y, orientation.z, orientation.w
         )
-        self._last_pose_orientation_monotonic = time.monotonic()
+        yaw = _yaw_from_quaternion(
+            orientation.x, orientation.y, orientation.z, orientation.w
+        )
+        with self._state_lock:
+            self._downward_alignment = alignment
+            if alignment is not None and yaw is not None:
+                self._current_yaw = yaw
+                self._last_pose_orientation_monotonic = now_s
+                self._yaw_fault_reported = False
+            else:
+                self._current_yaw = None
+
         if self._last_range_time is None:
-            self._altitude_m = float(msg.pose.position.z)
-        elif self._downward_alignment is not None:
-            self._altitude_m = self._range_distance_m * self._downward_alignment
+            z_val = float(msg.pose.position.z)
+            if math.isfinite(z_val):
+                self._altitude_m = z_val
+        elif alignment is not None:
+            self._altitude_m = self._range_distance_m * alignment
+
+    def _yaw_is_fresh(self, now_sec: Optional[float] = None) -> bool:
+        now = time.monotonic() if now_sec is None else now_sec
+        if self._mock_mode:
+            return math.isfinite(self._mock_yaw)
+        with self._state_lock:
+            current_yaw = self._current_yaw
+            last_pose_monotonic = self._last_pose_orientation_monotonic
+        return _yaw_is_fresh(current_yaw, last_pose_monotonic, now, self._pose_timeout)
 
     def _orientation_is_fresh(self, now_sec: Optional[float] = None) -> bool:
         now = time.monotonic() if now_sec is None else now_sec
@@ -593,6 +810,9 @@ class MavrosBridgeNode(Node):
             self._reset_stale_setpoint_failsafe()
             self._mock_landing = False
             self._mock_target_z = alt
+            self._takeoff_in_progress = True
+            self._takeoff_target_alt = alt
+            self._takeoff_deadline = deadline
             res.success = True
             res.message = (
                 f"Mock takeoff initiated to {alt:.2f} m; monitor flight telemetry for completion"
@@ -648,17 +868,24 @@ class MavrosBridgeNode(Node):
             res.message = f"Takeoff failed during arming verification: {error}"
             return res
 
+        self._takeoff_in_progress = True
+        self._takeoff_target_alt = alt
+        self._takeoff_deadline = deadline
         takeoff_request = CommandTOL.Request()
         takeoff_request.altitude = alt
         takeoff_response, error = self._call_sync(
             self._tol_cli, takeoff_request, deadline, "Takeoff command"
         )
         if takeoff_response is None or not takeoff_response.success:
+            self._takeoff_in_progress = False
+            self._takeoff_deadline = None
             self._request_stale_setpoint_land()
             res.success = False
             res.message = error or "FCU rejected takeoff command"
             return res
         if not self._fcu_connected() or not self._armed or self._mode != "GUIDED":
+            self._takeoff_in_progress = False
+            self._takeoff_deadline = None
             self._request_stale_setpoint_land()
             res.success = False
             res.message = (
@@ -835,16 +1062,40 @@ class MavrosBridgeNode(Node):
         if self._armed and self._mode == "GUIDED":
             if self._guided_session_started_at is None:
                 self._guided_session_started_at = now_s
-                self._last_cmd_time = None
-                self._last_cmd_vel = Twist()
+                with self._state_lock:
+                    self._last_cmd_time = None
+                    self._last_cmd_vel = Twist()
         else:
             self._guided_session_started_at = None
 
-        cmd_age_sec = None
-        if self._last_cmd_time is not None:
-            cmd_age_sec = now_s - self._last_cmd_time
+        with self._state_lock:
+            last_cmd_time = self._last_cmd_time
+            last_cmd_vel = self._last_cmd_vel
+            current_yaw = self._current_yaw
+            last_pose_monotonic = self._last_pose_orientation_monotonic
+
+        takeoff_alt_now = self._mock_z if self._mock_mode else self._altitude_m
+        takeoff_climbing = _takeoff_climb_active(
+            self._takeoff_in_progress,
+            self._armed,
+            self._mode,
+            takeoff_alt_now,
+            self._takeoff_target_alt,
+            self._takeoff_deadline,
+            now_s,
+            last_cmd_time,
+        )
+        if self._takeoff_in_progress and not takeoff_climbing:
+            self._takeoff_in_progress = False
+            self._takeoff_deadline = None
+            if self._armed and self._mode == "GUIDED":
+                # Start navigation command startup grace once takeoff climb completes.
+                self._guided_session_started_at = now_s
+
+        if last_cmd_time is not None:
+            cmd_age_sec = now_s - last_cmd_time
             if not _is_setpoint_stale(cmd_age_sec, self._cmd_timeout):
-                cmd = self._last_cmd_vel
+                cmd = last_cmd_vel
 
         if not self._mock_mode:
             if not self._armed:
@@ -871,8 +1122,11 @@ class MavrosBridgeNode(Node):
                 self._failsafe_land_inflight = False
                 self._failsafe_land_fault = ""
                 self._failsafe_land_fault_reported = False
+            if takeoff_climbing:
+                # Let ArduPilot CommandTOL complete ascent without zero-velocity interruption.
+                return
             stale_command = self._mode == "GUIDED" and _navigation_command_is_stale(
-                self._last_cmd_time,
+                last_cmd_time,
                 self._guided_session_started_at,
                 now_s,
                 self._cmd_timeout,
@@ -884,39 +1138,69 @@ class MavrosBridgeNode(Node):
                 if self._mode == "GUIDED":
                     self._request_stale_setpoint_land()
                 return
+
+            yaw_valid = _yaw_is_fresh(
+                current_yaw, last_pose_monotonic, now_s, self._pose_timeout
+            )
+            if self._mode == "GUIDED" and not yaw_valid:
+                if not self._yaw_fault_reported:
+                    self.get_logger().error(
+                        "Vehicle yaw from /mavros/local_position/pose is unavailable or stale; "
+                        "blocking body-to-ENU velocity conversion."
+                    )
+                    self._yaw_fault_reported = True
+                pose_lost_mid_flight = last_pose_monotonic is not None
+                grace_expired = (
+                    self._guided_session_started_at is not None
+                    and now_s - self._guided_session_started_at > self._cmd_startup_grace
+                )
+                if pose_lost_mid_flight or grace_expired:
+                    self._activate_stale_setpoint_failsafe()
+                    self._request_stale_setpoint_land()
+                return
+
             if not _should_publish_velocity(
                 self._armed,
                 self._mode,
                 self._fcu_connected(),
                 stale_command,
                 self._velocity_failsafe_active,
+                yaw_valid,
             ):
                 return
-            self._mav_cmd_vel_pub.publish(cmd)
+            enu_cmd = _body_twist_to_enu_twist(cmd, current_yaw)
+            self._mav_cmd_vel_pub.publish(enu_cmd)
             return
 
-        stale_command = self._armed and self._mode == "GUIDED" and _navigation_command_is_stale(
-            self._last_cmd_time,
-            self._guided_session_started_at,
-            now_s,
-            self._cmd_timeout,
-            self._cmd_startup_grace,
+        stale_command = (
+            not takeoff_climbing
+            and self._armed
+            and self._mode == "GUIDED"
+            and _navigation_command_is_stale(
+                last_cmd_time,
+                self._guided_session_started_at,
+                now_s,
+                self._cmd_timeout,
+                self._cmd_startup_grace,
+            )
         )
         if stale_command:
             self._activate_stale_setpoint_failsafe()
-        if self._velocity_failsafe_active and self._armed and self._mode == "GUIDED":
-            self._request_stale_setpoint_land()
+        if (
+            not self._armed
+            or self._mode != "GUIDED"
+            or (self._velocity_failsafe_active and self._armed and self._mode == "GUIDED")
+        ):
+            if self._velocity_failsafe_active and self._armed and self._mode == "GUIDED":
+                self._request_stale_setpoint_land()
             cmd = Twist()
 
         now = self.get_clock().now()
         dt = 1.0 / max(self._rate_hz, 1.0)
         if self._armed:
-            vx_b = cmd.linear.x
-            vy_b = cmd.linear.y
-            c_y = math.cos(self._mock_yaw)
-            s_y = math.sin(self._mock_yaw)
-            self._mock_x += (vx_b * c_y - vy_b * s_y) * dt
-            self._mock_y += (vx_b * s_y + vy_b * c_y) * dt
+            vx_enu, vy_enu = _body_to_enu_velocity(cmd.linear.x, cmd.linear.y, self._mock_yaw)
+            self._mock_x += vx_enu * dt
+            self._mock_y += vy_enu * dt
             self._mock_yaw = math.atan2(
                 math.sin(self._mock_yaw + cmd.angular.z * dt),
                 math.cos(self._mock_yaw + cmd.angular.z * dt),
@@ -939,6 +1223,7 @@ class MavrosBridgeNode(Node):
         self._altitude_m = self._mock_z
         self._range_distance_m = float(max(0.08, self._mock_z))
         self._downward_alignment = 1.0
+        self._current_yaw = self._mock_yaw
         self._last_pose_orientation_monotonic = time.monotonic()
         self._last_mavros_time = now
         self._last_mavros_monotonic = time.monotonic()
@@ -1053,14 +1338,15 @@ class MavrosBridgeNode(Node):
         fs.battery_age_sec = float(battery_age)
         self._status_pub.publish(fs)
 
+        yaw_ok = self._yaw_is_fresh(now_monotonic)
         ph = ComponentHealth()
         ph.component_name = "pixhawk"
         ph.stamp = stamp
         if connected_now:
             ph.status = ComponentHealth.OK
             ph.detail = (
-                f"ArduPilot connected (mode={self._mode}, flow={flow_ok}, rng={range_ok}); "
-                "radio and EKF health are unavailable"
+                f"ArduPilot connected (mode={self._mode}, flow={flow_ok}, rng={range_ok}, "
+                f"yaw={yaw_ok}); radio and EKF health are unavailable"
             )
         else:
             ph.status = ComponentHealth.ERROR

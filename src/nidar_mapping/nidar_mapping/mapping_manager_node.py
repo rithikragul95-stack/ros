@@ -117,47 +117,67 @@ class MappingManagerNode(Node):
         if not self._has_odom:
             return
         ox, oy, yaw = self._pose
-        ranges = np.asarray(msg.ranges[::2], dtype=np.float32)
+        ranges = np.asarray(msg.ranges, dtype=np.float32)
         if len(ranges) == 0:
             return
-        angles = yaw + msg.angle_min + np.arange(0, len(msg.ranges), 2, dtype=np.float32) * msg.angle_increment
+        angles = yaw + msg.angle_min + np.arange(len(ranges), dtype=np.float32) * msg.angle_increment
         hits = np.isfinite(ranges) & (ranges >= msg.range_min) & (ranges <= msg.range_max)
-        beam_lens = np.where(hits, ranges, msg.range_max)
+        if not np.any(hits):
+            return
 
-        # Vectorized ray marching along all beams in 1 grid-resolution step increments
-        max_steps = max(2, int(math.ceil(msg.range_max / self._res)))
-        step_dists = np.linspace(0.0, 1.0, max_steps, endpoint=False, dtype=np.float32)[None, :]
-        dists = beam_lens[:, None] * step_dists
-        wx_free = ox + dists * np.cos(angles[:, None])
-        wy_free = oy + dists * np.sin(angles[:, None])
-        gx_free = np.floor((wx_free - self._origin_x) / self._res).astype(np.int32)
-        gy_free = np.floor((wy_free - self._origin_y) / self._res).astype(np.int32)
-        in_b = (
-            (gx_free >= 0)
-            & (gx_free < self._width_cells)
-            & (gy_free >= 0)
-            & (gy_free < self._height_cells)
+        # Trace only valid finite rays up to (range - resolution) so hit cells are never eroded,
+        # and deduplicate grid indices so free/occupied log-odds accumulate without spoke gaps.
+        hit_ranges = ranges[hits]
+        hit_angles = angles[hits]
+        hit_cos = np.cos(hit_angles)
+        hit_sin = np.sin(hit_angles)
+
+        ex = ox + hit_ranges * hit_cos
+        ey = oy + hit_ranges * hit_sin
+        gx_h = np.floor((ex - self._origin_x) / self._res).astype(np.int32)
+        gy_h = np.floor((ey - self._origin_y) / self._res).astype(np.int32)
+        hb = (
+            (gx_h >= 0)
+            & (gx_h < self._width_cells)
+            & (gy_h >= 0)
+            & (gy_h < self._height_cells)
         )
-        gx_v = gx_free[in_b]
-        gy_v = gy_free[in_b]
-        self._observed[gy_v, gx_v] = True
-        self._log_odds[gy_v, gx_v] = np.maximum(-4.0, self._log_odds[gy_v, gx_v] - 0.65)
+        occ_flat = (gy_h[hb] * self._width_cells + gx_h[hb]).astype(np.int64)
+        occ_unique = np.unique(occ_flat)
 
-        if np.any(hits):
-            ex = ox + ranges[hits] * np.cos(angles[hits])
-            ey = oy + ranges[hits] * np.sin(angles[hits])
-            gx_h = np.floor((ex - self._origin_x) / self._res).astype(np.int32)
-            gy_h = np.floor((ey - self._origin_y) / self._res).astype(np.int32)
-            hb = (
-                (gx_h >= 0)
-                & (gx_h < self._width_cells)
-                & (gy_h >= 0)
-                & (gy_h < self._height_cells)
+        step_res = 0.5 * self._res
+        max_free_dist = float(np.max(hit_ranges)) - self._res
+        if max_free_dist > 0.0:
+            steps = np.arange(0.0, max_free_dist + step_res, step_res, dtype=np.float32)
+            # Only step strictly before each ray's hit cell
+            free_limit = np.maximum(0.0, hit_ranges - 1.2 * self._res)[:, None]
+            in_ray = steps[None, :] < free_limit
+            dists = steps[None, :] * np.ones((len(hit_ranges), 1), dtype=np.float32)
+            wx_free = ox + dists[in_ray] * np.repeat(hit_cos[:, None], len(steps), axis=1)[in_ray]
+            wy_free = oy + dists[in_ray] * np.repeat(hit_sin[:, None], len(steps), axis=1)[in_ray]
+            gx_free = np.floor((wx_free - self._origin_x) / self._res).astype(np.int32)
+            gy_free = np.floor((wy_free - self._origin_y) / self._res).astype(np.int32)
+            in_b = (
+                (gx_free >= 0)
+                & (gx_free < self._width_cells)
+                & (gy_free >= 0)
+                & (gy_free < self._height_cells)
             )
-            gxh = gx_h[hb]
-            gyh = gy_h[hb]
-            self._observed[gyh, gxh] = True
-            self._log_odds[gyh, gxh] = np.minimum(6.0, self._log_odds[gyh, gxh] + 1.4)
+            free_flat = (gy_free[in_b] * self._width_cells + gx_free[in_b]).astype(np.int64)
+            free_unique = np.unique(free_flat)
+            if len(occ_unique) > 0:
+                free_unique = np.setdiff1d(free_unique, occ_unique, assume_unique=True)
+            if len(free_unique) > 0:
+                fy = free_unique // self._width_cells
+                fx = free_unique % self._width_cells
+                self._observed[fy, fx] = True
+                self._log_odds[fy, fx] = np.maximum(-4.0, self._log_odds[fy, fx] - 0.65)
+
+        if len(occ_unique) > 0:
+            oy_i = occ_unique // self._width_cells
+            ox_i = occ_unique % self._width_cells
+            self._observed[oy_i, ox_i] = True
+            self._log_odds[oy_i, ox_i] = np.minimum(6.0, self._log_odds[oy_i, ox_i] + 1.4)
 
     def _publish_map_tf(self) -> None:
         tf_msg = TransformStamped()
@@ -208,9 +228,12 @@ class MappingManagerNode(Node):
         img[arr >= 65] = 0
         img_flipped = np.flipud(img)
 
-        with open(pgm_path, "wb") as f:
+        tmp_pgm = pgm_path.with_suffix(".pgm.tmp")
+        with open(tmp_pgm, "wb") as f:
             f.write(f"P5\n{w} {h}\n255\n".encode("ascii"))
             f.write(img_flipped.tobytes())
+            f.flush()
+        tmp_pgm.replace(pgm_path)
 
         ox = self._latest_map.info.origin.position.x
         oy = self._latest_map.info.origin.position.y

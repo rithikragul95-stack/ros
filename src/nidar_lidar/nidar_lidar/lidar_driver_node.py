@@ -7,6 +7,7 @@ from geometry_msgs.msg import PoseStamped
 from nidar_interfaces.msg import ComponentHealth
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 
@@ -50,7 +51,9 @@ class LidarDriverNode(Node):
         self.declare_parameter("scan_frequency_hz", 10.0)
         self.declare_parameter("range_min_m", 0.18)
         self.declare_parameter("range_max_m", 12.0)
-        self.declare_parameter("blind_sectors_deg", [])
+        blind_param = self.declare_parameter(
+            "blind_sectors_deg", Parameter.Type.DOUBLE_ARRAY
+        )
 
         self._mock_mode = bool(self.get_parameter("mock_mode").value)
         self._port = str(self.get_parameter("port").value)
@@ -59,9 +62,12 @@ class LidarDriverNode(Node):
         self._scan_hz = float(self.get_parameter("scan_frequency_hz").value)
         self._range_min = float(self.get_parameter("range_min_m").value)
         self._range_max = float(self.get_parameter("range_max_m").value)
-        self._blind_sectors = self._parse_sectors(
-            list(self.get_parameter("blind_sectors_deg").value)
+        blind_deg = (
+            []
+            if blind_param.type_ == Parameter.Type.NOT_SET
+            else list(blind_param.value)
         )
+        self._blind_sectors = self._parse_sectors(blind_deg)
 
         self._scan_pub = self.create_publisher(LaserScan, "/scan", qos_profile_sensor_data)
         health_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -145,7 +151,12 @@ class LidarDriverNode(Node):
         for idx, pt in enumerate(scan_data.points):
             angle = msg.angle_min + idx * msg.angle_increment
             r = pt.range
-            if self._is_masked(angle) or r < self._range_min or r > self._range_max:
+            if (
+                self._is_masked(angle)
+                or not math.isfinite(r)
+                or r < self._range_min
+                or r > self._range_max
+            ):
                 r = math.inf
             ranges.append(float(r))
             intensities.append(float(pt.intensity))
@@ -170,7 +181,12 @@ class LidarDriverNode(Node):
         out_ranges: List[float] = []
         for i, r in enumerate(msg.ranges):
             angle = msg.angle_min + i * msg.angle_increment
-            if self._is_masked(angle) or r < self._range_min or r > self._range_max:
+            if (
+                self._is_masked(angle)
+                or not math.isfinite(r)
+                or r < self._range_min
+                or r > self._range_max
+            ):
                 out_ranges.append(math.inf)
             else:
                 out_ranges.append(r)

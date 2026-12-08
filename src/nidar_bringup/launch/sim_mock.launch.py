@@ -2,7 +2,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -11,6 +11,7 @@ from launch_ros.actions import Node
 def generate_launch_description() -> LaunchDescription:
     bringup_share = Path(get_package_share_directory("nidar_bringup"))
     default_params = str(bringup_share / "config" / "system_params.yaml")
+    default_fastdds = str(bringup_share / "config" / "fastdds_profiles.xml")
     params_file = LaunchConfiguration("params_file")
 
     desc_launch = str(
@@ -21,6 +22,7 @@ def generate_launch_description() -> LaunchDescription:
     )
 
     return LaunchDescription([
+        SetEnvironmentVariable("FASTDDS_DEFAULT_PROFILES_FILE", default_fastdds),
         DeclareLaunchArgument("params_file", default_value=default_params),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(desc_launch)),
         IncludeLaunchDescription(

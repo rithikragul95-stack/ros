@@ -29,7 +29,7 @@ mavros_node:
       tf:
         listen: false
     setpoint_velocity:
-      mav_frame: "BODY_NED"
+      mav_frame: "LOCAL_NED"
     rangefinder:
       frame_id: "flow_rangefinder_link"
     px4flow:

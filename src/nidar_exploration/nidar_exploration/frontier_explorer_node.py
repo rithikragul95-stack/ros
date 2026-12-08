@@ -24,28 +24,152 @@ def _yaw_to_quat(yaw: float):
     return (0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw))
 
 
+def validate_exploration_map(
+    msg: Optional[OccupancyGrid],
+    expected_frame: str = "map",
+    last_rx_monotonic: Optional[float] = None,
+    now_monotonic: Optional[float] = None,
+    max_age_sec: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Validate OccupancyGrid structure, frame_id, and freshness for exploration."""
+    if msg is None:
+        return False, "No occupancy grid received"
+    if expected_frame and msg.header.frame_id != expected_frame:
+        return False, f"Unexpected map frame '{msg.header.frame_id}' (expected '{expected_frame}')"
+    res = float(msg.info.resolution)
+    if not math.isfinite(res) or res <= 0.0:
+        return False, "Occupancy grid resolution must be positive and finite"
+    w = int(msg.info.width)
+    h = int(msg.info.height)
+    if w <= 0 or h <= 0:
+        return False, "Occupancy grid dimensions must be positive"
+    if len(msg.data) != w * h:
+        return False, f"Occupancy grid data length {len(msg.data)} != {w}*{h}"
+    ox = float(msg.info.origin.position.x)
+    oy = float(msg.info.origin.position.y)
+    if not (math.isfinite(ox) and math.isfinite(oy)):
+        return False, "Occupancy grid origin must be finite"
+    if max_age_sec is not None and last_rx_monotonic is not None:
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        age = now - last_rx_monotonic
+        if not math.isfinite(age) or age < 0.0 or age > max_age_sec:
+            return False, f"Occupancy grid is outdated (age={age:.2f}s)"
+    return True, ""
+
+
+def compute_reachable_distances(
+    free: np.ndarray,
+    occupied: np.ndarray,
+    start_xy: Tuple[float, float],
+    origin_x: float,
+    origin_y: float,
+    resolution: float,
+    clearance_m: float,
+) -> np.ndarray:
+    """Compute shortest traversable path distance (meters) from start_xy over cleared free space."""
+    h, w = free.shape
+    dist_map = np.full((h, w), -1.0, dtype=np.float32)
+
+    clear_cells = max(1, int(math.ceil(clearance_m / resolution)))
+    inflated = occupied.copy()
+    occ_ys, occ_xs = np.where(occupied)
+    if len(occ_xs) > 0:
+        for dy in range(-clear_cells, clear_cells + 1):
+            for dx in range(-clear_cells, clear_cells + 1):
+                if dx * dx + dy * dy > clear_cells * clear_cells:
+                    continue
+                ny = np.clip(occ_ys + dy, 0, h - 1)
+                nx = np.clip(occ_xs + dx, 0, w - 1)
+                inflated[ny, nx] = True
+
+    traversable = free & (~inflated)
+    sx = int(math.floor((start_xy[0] - origin_x) / resolution))
+    sy = int(math.floor((start_xy[1] - origin_y) / resolution))
+    if not (0 <= sx < w and 0 <= sy < h):
+        return dist_map
+
+    start_cell: Optional[Tuple[int, int]] = None
+    if traversable[sy, sx]:
+        start_cell = (sx, sy)
+    else:
+        best_d2 = 26
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                d2 = dx * dx + dy * dy
+                if d2 > 16:
+                    continue
+                nx, ny = sx + dx, sy + dy
+                if 0 <= nx < w and 0 <= ny < h and traversable[ny, nx] and d2 < best_d2:
+                    best_d2 = d2
+                    start_cell = (nx, ny)
+        if start_cell is None and free[sy, sx]:
+            start_cell = (sx, sy)
+            traversable[sy, sx] = True
+
+    if start_cell is None:
+        return dist_map
+
+    q = deque([start_cell])
+    dist_map[start_cell[1], start_cell[0]] = 0.0
+    step_cardinal = float(resolution)
+    step_diag = float(resolution * math.sqrt(2.0))
+    neighbors = (
+        (1, 0, step_cardinal),
+        (-1, 0, step_cardinal),
+        (0, 1, step_cardinal),
+        (0, -1, step_cardinal),
+        (1, 1, step_diag),
+        (1, -1, step_diag),
+        (-1, 1, step_diag),
+        (-1, -1, step_diag),
+    )
+    while q:
+        cx, cy = q.popleft()
+        cur_d = float(dist_map[cy, cx])
+        for dx, dy, step_d in neighbors:
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                continue
+            if not traversable[ny, nx] or dist_map[ny, nx] >= 0.0:
+                continue
+            if dx != 0 and dy != 0 and not (traversable[cy, cx + dx] and traversable[cy + dy, cx]):
+                continue
+            dist_map[ny, nx] = cur_d + step_d
+            q.append((nx, ny))
+
+    return dist_map
+
+
 class FrontierExplorerNode(Node):
-    """Detects unknown-free frontiers on /map and serves GetNextFrontier and Explore.action."""
+    """Detects reachable unknown-free frontiers on /map and serves GetNextFrontier and Explore.action."""
 
     def __init__(self) -> None:
         super().__init__("frontier_explorer_node")
 
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("min_frontier_cells", 6)
+        self.declare_parameter("max_frontier_cluster_cells", 30)
         self.declare_parameter("distance_weight", 1.0)
         self.declare_parameter("gain_weight", 0.15)
         self.declare_parameter("blacklist_radius_m", 0.8)
-        self.declare_parameter("robot_clearance_m", 0.40)
+        self.declare_parameter("robot_clearance_m", 0.45)
+        self.declare_parameter("map_timeout_sec", 10.0)
 
         self._map_frame = str(self.get_parameter("map_frame").value)
         self._min_cells = int(self.get_parameter("min_frontier_cells").value)
+        self._max_cluster_cells = int(
+            self.get_parameter("max_frontier_cluster_cells").value
+        )
         self._w_dist = float(self.get_parameter("distance_weight").value)
         self._w_gain = float(self.get_parameter("gain_weight").value)
         self._bl_radius = float(self.get_parameter("blacklist_radius_m").value)
         self._clearance = float(self.get_parameter("robot_clearance_m").value)
+        self._map_timeout = float(self.get_parameter("map_timeout_sec").value)
 
         self._cb_group = ReentrantCallbackGroup()
         self._latest_map: Optional[OccupancyGrid] = None
+        self._last_map_monotonic: Optional[float] = None
+        self._map_seq = 0
         self._latest_odom: Optional[Odometry] = None
         self._survivor_count = 0
 
@@ -91,7 +215,13 @@ class FrontierExplorerNode(Node):
         self.get_logger().info("Frontier explorer initialized (GetNextFrontier + Explore.action).")
 
     def _map_cb(self, msg: OccupancyGrid) -> None:
+        valid, reason = validate_exploration_map(msg, expected_frame=self._map_frame)
+        if not valid:
+            self.get_logger().warning(f"Rejected invalid /map in explorer: {reason}")
+            return
         self._latest_map = msg
+        self._last_map_monotonic = time.monotonic()
+        self._map_seq += 1
 
     def _odom_cb(self, msg: Odometry) -> None:
         self._latest_odom = msg
@@ -99,40 +229,44 @@ class FrontierExplorerNode(Node):
     def _survivors_cb(self, msg: SurvivorArray) -> None:
         self._survivor_count = len(msg.survivors)
 
-    def _extract_frontiers(self) -> List[Tuple[float, float, int]]:
-        if self._latest_map is None or self._latest_map.info.resolution <= 0.0:
-            return []
+    def _extract_frontiers(
+        self, px: float = 0.0, py: float = 0.0
+    ) -> Tuple[List[Tuple[float, float, int, float]], bool]:
+        """Extract reachable frontier clusters as (wx, wy, size, path_dist_m) and map_valid."""
+        valid, _ = validate_exploration_map(
+            self._latest_map,
+            expected_frame=self._map_frame,
+            last_rx_monotonic=self._last_map_monotonic,
+            now_monotonic=time.monotonic(),
+            max_age_sec=self._map_timeout,
+        )
+        if not valid or self._latest_map is None:
+            return [], False
 
         m = self._latest_map
-        res = m.info.resolution
-        w, h = m.info.width, m.info.height
-        ox, oy = m.info.origin.position.x, m.info.origin.position.y
+        res = float(m.info.resolution)
+        w, h = int(m.info.width), int(m.info.height)
+        ox, oy = float(m.info.origin.position.x), float(m.info.origin.position.y)
         grid = np.asarray(m.data, dtype=np.int8).reshape((h, w))
 
         free = grid == 0
-        unknown = grid == -1
+        unknown = grid < 0
         occupied = grid >= 65
+
+        dist_map = compute_reachable_distances(
+            free, occupied, (px, py), ox, oy, res, self._clearance
+        )
+        reachable = dist_map >= 0.0
 
         adj_unknown = np.zeros_like(free)
         adj_unknown[1:, :] |= unknown[:-1, :]
         adj_unknown[:-1, :] |= unknown[1:, :]
         adj_unknown[:, 1:] |= unknown[:, :-1]
         adj_unknown[:, :-1] |= unknown[:, 1:]
-        frontier_mask = free & adj_unknown
-
-        clear_cells = max(1, int(math.ceil(self._clearance / res)))
-        occ_ys, occ_xs = np.where(occupied)
-        if len(occ_xs) > 0:
-            for dy in range(-clear_cells, clear_cells + 1):
-                for dx in range(-clear_cells, clear_cells + 1):
-                    if dx * dx + dy * dy > clear_cells * clear_cells:
-                        continue
-                    ny = np.clip(occ_ys + dy, 0, h - 1)
-                    nx = np.clip(occ_xs + dx, 0, w - 1)
-                    frontier_mask[ny, nx] = False
+        frontier_mask = reachable & adj_unknown
 
         visited = np.zeros_like(frontier_mask)
-        clusters: List[Tuple[float, float, int]] = []
+        clusters: List[Tuple[float, float, int, float]] = []
         f_ys, f_xs = np.where(frontier_mask)
         for sy, sx in zip(f_ys.tolist(), f_xs.tolist()):
             if visited[sy, sx]:
@@ -140,7 +274,8 @@ class FrontierExplorerNode(Node):
             q = deque([(sx, sy)])
             visited[sy, sx] = True
             pts = []
-            while q:
+            max_cells = max(self._min_cells, self._max_cluster_cells)
+            while q and len(pts) < max_cells:
                 cx, cy = q.popleft()
                 pts.append((cx, cy))
                 for dx in (-1, 0, 1):
@@ -148,25 +283,39 @@ class FrontierExplorerNode(Node):
                         if dx == 0 and dy == 0:
                             continue
                         nx, ny = cx + dx, cy + dy
-                        if 0 <= nx < w and 0 <= ny < h and frontier_mask[ny, nx] and not visited[ny, nx]:
+                        if (
+                            0 <= nx < w
+                            and 0 <= ny < h
+                            and frontier_mask[ny, nx]
+                            and not visited[ny, nx]
+                        ):
                             visited[ny, nx] = True
                             q.append((nx, ny))
+            # Unmark unconsumed queue items so remaining arc forms its own cluster
+            for rx, ry in q:
+                visited[ry, rx] = False
             if len(pts) >= self._min_cells:
                 mean_x = sum(p[0] for p in pts) / len(pts)
                 mean_y = sum(p[1] for p in pts) / len(pts)
-                wx = ox + (mean_x + 0.5) * res
-                wy = oy + (mean_y + 0.5) * res
-                clusters.append((wx, wy, len(pts)))
-        return clusters
+                # Snap target to the reachable cleared cell closest to cluster centroid
+                snap_x, snap_y = min(
+                    pts,
+                    key=lambda p: (p[0] - mean_x) ** 2 + (p[1] - mean_y) ** 2,
+                )
+                wx = ox + (snap_x + 0.5) * res
+                wy = oy + (snap_y + 0.5) * res
+                path_dist = max(float(dist_map[snap_y, snap_x]), math.hypot(wx - px, wy - py))
+                clusters.append((wx, wy, len(pts), path_dist))
+        return clusters, True
 
-    def _publish_markers(self, clusters: List[Tuple[float, float, int]]) -> None:
+    def _publish_markers(self, clusters: List[Tuple[float, float, int, float]]) -> None:
         arr = MarkerArray()
         clear = Marker()
         clear.action = Marker.DELETEALL
         arr.markers.append(clear)
 
         stamp = self.get_clock().now().to_msg()
-        for idx, (wx, wy, _size) in enumerate(clusters):
+        for idx, (wx, wy, _size, _dist) in enumerate(clusters):
             mk = Marker()
             mk.header.frame_id = self._map_frame
             mk.header.stamp = stamp
@@ -191,28 +340,29 @@ class FrontierExplorerNode(Node):
     def _select_best_frontier(
         self, px: float, py: float, blacklist: List[Point]
     ) -> Tuple[Optional[PoseStamped], int, int, bool]:
-        clusters = self._extract_frontiers()
+        clusters, map_valid = self._extract_frontiers(px, py)
         self._publish_markers(clusters)
+        if not map_valid:
+            return None, 0, 0, False
         if not clusters:
-            return None, 0, 0, (self._latest_map is not None)
+            return None, 0, 0, True
 
         best_score = -math.inf
-        best: Optional[Tuple[float, float, int]] = None
-        for wx, wy, size in clusters:
+        best: Optional[Tuple[float, float, int, float]] = None
+        for wx, wy, size, path_dist in clusters:
             if any(math.hypot(wx - bl.x, wy - bl.y) < self._bl_radius for bl in blacklist):
                 continue
-            dist = math.hypot(wx - px, wy - py)
-            if dist < 0.4:
+            if math.hypot(wx - px, wy - py) < 0.4:
                 continue
-            score = self._w_gain * size - self._w_dist * dist
+            score = self._w_gain * size - self._w_dist * path_dist
             if score > best_score:
                 best_score = score
-                best = (wx, wy, size)
+                best = (wx, wy, size, path_dist)
 
         if best is None:
             return None, 0, len(clusters), True
 
-        wx, wy, size = best
+        wx, wy, size, _path_dist = best
         qx, qy, qz, qw = _yaw_to_quat(math.atan2(wy - py, wx - px))
         goal = PoseStamped()
         goal.header.stamp = self.get_clock().now().to_msg()
@@ -235,7 +385,11 @@ class FrontierExplorerNode(Node):
         if goal is None:
             res.found = False
             res.area_exhausted = exhausted
-            res.status_message = "No reachable frontiers remaining."
+            res.status_message = (
+                "No reachable frontiers remaining."
+                if exhausted
+                else "Valid occupancy grid is unavailable or outdated."
+            )
             return res
 
         res.found = True
@@ -324,17 +478,33 @@ class FrontierExplorerNode(Node):
                 continue
 
             res_fut = nav_handle.get_result_async()
+            preempted_by_limit = False
             while rclpy.ok() and not res_fut.done():
                 if goal_handle.is_cancel_requested:
                     nav_handle.cancel_goal_async()
                     break
+                if (
+                    req.max_duration_sec > 0.0
+                    and (time.monotonic() - start_s) >= req.max_duration_sec
+                ) or (
+                    req.target_survivor_quota > 0
+                    and self._survivor_count >= req.target_survivor_quota
+                ):
+                    nav_handle.cancel_goal_async()
+                    preempted_by_limit = True
+                    break
                 time.sleep(0.1)
-            if goal_handle.is_cancel_requested:
+            if goal_handle.is_cancel_requested or preempted_by_limit:
                 continue
 
             nav_res = res_fut.result().result
             if nav_res.success:
                 visited += 1
+                # Wait briefly for slam_toolbox to publish an updated /map before next frontier query
+                prev_seq = self._map_seq
+                wait_end = time.monotonic() + 1.2
+                while rclpy.ok() and self._map_seq == prev_seq and time.monotonic() < wait_end:
+                    time.sleep(0.05)
             else:
                 blacklist.append(target.pose.position)
 

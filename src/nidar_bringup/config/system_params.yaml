@@ -96,9 +96,13 @@ navigator_node:
     max_vertical_vel_mps: 0.30
     max_angular_vel_rps: 0.80
     robot_radius_m: 0.38
-    inflation_radius_m: 0.55
+    inflation_radius_m: 0.45
     min_obstacle_clearance_m: 0.45
+    emergency_stop_distance_m: 0.32
     goal_tolerance_m: 0.35
+    map_timeout_sec: 10.0
+    scan_timeout_sec: 1.0
+    odom_timeout_sec: 1.0
     cruise_altitude_m: 1.2
 
 frontier_explorer_node:
@@ -107,6 +111,8 @@ frontier_explorer_node:
     distance_weight: 1.0
     gain_weight: 0.15
     blacklist_radius_m: 0.8
+    robot_clearance_m: 0.45
+    map_timeout_sec: 10.0
 
 mission_manager_node:
   ros__parameters:
