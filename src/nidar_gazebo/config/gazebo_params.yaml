@@ -10,3 +10,22 @@ nidar_gazebo:
     pitch: 0.0
     yaw: 0.0
   ardupilot_gazebo_plugin_dir: "/home/yogesh/ardupilot_gazebo/build"
+
+nidar_rescue_arena:
+  world_name: "nidar_rescue_arena"
+  world_bounds_m:
+    x_min: -6.0
+    x_max: 6.0
+    y_min: -5.0
+    y_max: 5.0
+    wall_height_m: 2.60
+  doorway_min_clearance_m: 1.20
+  doorway_min_height_m: 2.20
+  drone_spawn_pose: [0.0, 0.0, 0.145, 0.0, 0.0, 0.0]
+  survivors:
+    - {id: "survivor_01", zone: "North corridor", x: 0.8, y: 3.8}
+    - {id: "survivor_02", zone: "North-West room", x: -4.2, y: 3.2}
+    - {id: "survivor_03", zone: "North-East room", x: 4.6, y: 3.4}
+    - {id: "survivor_04", zone: "South-West room", x: -4.0, y: -3.2}
+    - {id: "survivor_05", zone: "South-East room", x: 4.2, y: -3.4}
+    - {id: "survivor_06", zone: "South corridor", x: 0.0, y: -3.8}

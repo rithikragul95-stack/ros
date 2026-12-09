@@ -1,0 +1,157 @@
+<?xml version="1.0"?>
+<sdf version="1.10">
+  <model name="nidar_drone_sensors">
+    <!-- Wrap the locked G2 nidar_drone physics model without modifying it -->
+    <include>
+      <uri>model://nidar_drone</uri>
+      <name>nidar_drone</name>
+    </include>
+
+    <!-- Rigid lightweight sensor payload link aligned with base_link -->
+    <link name="sensor_suite_link">
+      <pose>0 0 0 0 0 0</pose>
+      <inertial>
+        <pose>0 0 0 0 0 0</pose>
+        <mass>0.01</mass>
+        <inertia>
+          <ixx>1e-5</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1e-5</iyy><iyz>0</iyz>
+          <izz>1e-5</izz>
+        </inertia>
+      </inertial>
+
+      <!-- G3.1: YDLIDAR G2 2D 360-deg LiDAR (base_link -> lidar_link: 0.0 0.0 0.09) -->
+      <sensor name="ydlidar_g2" type="gpu_lidar">
+        <pose>0.0 0.0 0.09 0 0 0</pose>
+        <frame_id>lidar_link</frame_id>
+        <always_on>true</always_on>
+        <update_rate>10.0</update_rate>
+        <visualize>false</visualize>
+        <topic>/nidar/sim/scan_raw</topic>
+        <lidar>
+          <scan>
+            <horizontal>
+              <samples>360</samples>
+              <resolution>1</resolution>
+              <min_angle>-3.14159265</min_angle>
+              <max_angle>3.14159265</max_angle>
+            </horizontal>
+          </scan>
+          <range>
+            <min>0.18</min>
+            <max>12.0</max>
+            <resolution>0.01</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+        </lidar>
+      </sensor>
+
+      <!-- G3.2: Caddx Ratel 2 RGB camera (0.14 0.0 -0.01, pitch +10 deg down -> camera_optical_frame) -->
+      <sensor name="caddx_ratel2_rgb" type="camera">
+        <pose>0.14 0.0 -0.01 0 0.174533 0</pose>
+        <frame_id>camera_optical_frame</frame_id>
+        <always_on>true</always_on>
+        <update_rate>20.0</update_rate>
+        <topic>/nidar/sim/camera/image_raw</topic>
+        <camera>
+          <horizontal_fov>1.919862</horizontal_fov>
+          <image>
+            <width>720</width>
+            <height>576</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.1</near>
+            <far>30.0</far>
+          </clip>
+          <camera_info_topic>/nidar/sim/camera/camera_info</camera_info_topic>
+        </camera>
+      </sensor>
+
+      <!-- G3.3: MLX90640 32x24 thermal camera (0.14 0.035 -0.01, pitch +10 deg down -> thermal_optical_frame) -->
+      <sensor name="mlx90640_thermal" type="thermal">
+        <pose>0.14 0.035 -0.01 0 0.174533 0</pose>
+        <frame_id>thermal_optical_frame</frame_id>
+        <always_on>true</always_on>
+        <update_rate>8.0</update_rate>
+        <topic>/nidar/sim/thermal_raw</topic>
+        <camera>
+          <horizontal_fov>0.959931</horizontal_fov>
+          <image>
+            <width>32</width>
+            <height>24</height>
+            <format>L16</format>
+          </image>
+          <clip>
+            <near>0.1</near>
+            <far>30.0</far>
+          </clip>
+        </camera>
+        <plugin filename="gz-sim-thermal-sensor-system" name="gz::sim::systems::ThermalSensor">
+          <min_temp>288.15</min_temp>
+          <max_temp>320.15</max_temp>
+          <resolution>0.01</resolution>
+        </plugin>
+      </sensor>
+
+      <!-- G3.5a: Matek 3901-L0X downward rangefinder (0.0 0.0 -0.065, pitch +90 deg -> flow_rangefinder_link) -->
+      <sensor name="matek_rangefinder" type="gpu_lidar">
+        <pose>0.0 0.0 -0.065 0 1.570796 0</pose>
+        <frame_id>flow_rangefinder_link</frame_id>
+        <always_on>true</always_on>
+        <update_rate>30.0</update_rate>
+        <topic>/nidar/sim/rangefinder_raw</topic>
+        <lidar>
+          <scan>
+            <horizontal>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0.0</min_angle>
+              <max_angle>0.0</max_angle>
+            </horizontal>
+          </scan>
+          <range>
+            <min>0.04</min>
+            <max>8.0</max>
+            <resolution>0.005</resolution>
+          </range>
+        </lidar>
+      </sensor>
+
+      <!-- G3.5b: Matek 3901-L0X downward optical-flow camera (0.0 0.0 -0.065, pitch +90 deg) -->
+      <sensor name="matek_optical_flow_cam" type="camera">
+        <pose>0.0 0.0 -0.065 0 1.570796 0</pose>
+        <frame_id>flow_rangefinder_link</frame_id>
+        <always_on>true</always_on>
+        <update_rate>30.0</update_rate>
+        <topic>/nidar/sim/flow_image_raw</topic>
+        <camera>
+          <horizontal_fov>0.733038</horizontal_fov>
+          <image>
+            <width>64</width>
+            <height>64</height>
+            <format>L8</format>
+          </image>
+          <clip>
+            <near>0.04</near>
+            <far>15.0</far>
+          </clip>
+        </camera>
+      </sensor>
+    </link>
+
+    <joint name="sensor_suite_joint" type="revolute">
+      <parent>nidar_drone::base_link</parent>
+      <child>sensor_suite_link</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>0</lower><upper>0</upper><effort>0</effort><velocity>0</velocity></limit>
+        <dynamics><damping>1.0</damping></dynamics>
+      </axis>
+    </joint>
+  </model>
+</sdf>

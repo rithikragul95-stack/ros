@@ -1,0 +1,39 @@
+# MAVROS2 configuration for NIDAR Gazebo G3+ simulation
+# Note: rangefinder and px4flow plugins are excluded so gz_sensor_bridge_node
+# is the sole publisher on /mavros/rangefinder/rangefinder and
+# /mavros/px4flow/raw/optical_flow_rad, while mavros publishes /mavros/imu/data.
+/**:
+  ros__parameters:
+    fcu_url: "udp://:14550@"
+    gcs_url: ""
+    target_system_id: 1
+    target_component_id: 1
+    fcu_protocol: "v2.0"
+
+    plugin_allowlist:
+      - "sys_status"
+      - "sys_time"
+      - "command"
+      - "imu"
+      - "local_position"
+      - "setpoint_position"
+      - "setpoint_velocity"
+      - "setpoint_raw"
+      - "vision_pose_estimate"
+      - "rc_io"
+      - "statustext"
+
+/**/local_position:
+  ros__parameters:
+    frame_id: "map"
+    tf:
+      send: false
+
+/**/vision_pose:
+  ros__parameters:
+    tf:
+      listen: false
+
+/**/setpoint_velocity:
+  ros__parameters:
+    mav_frame: "LOCAL_NED"

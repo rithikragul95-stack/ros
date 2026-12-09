@@ -1,0 +1,172 @@
+<?xml version="1.0" ?>
+<sdf version="1.10">
+  <world name="g3_sensors_arena">
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+    <plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+
+    <scene>
+      <ambient>0.55 0.55 0.58 1.0</ambient>
+      <background>0.18 0.20 0.22 1.0</background>
+      <shadows>false</shadows>
+    </scene>
+
+    <spherical_coordinates>
+      <latitude_deg>-35.363262</latitude_deg>
+      <longitude_deg>149.165237</longitude_deg>
+      <elevation>584</elevation>
+      <heading_deg>0</heading_deg>
+      <surface_model>EARTH_WGS84</surface_model>
+    </spherical_coordinates>
+
+    <light type="directional" name="arena_overhead_light">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 6 0 0 0</pose>
+      <diffuse>0.75 0.75 0.72 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.25 0.15 -0.95</direction>
+    </light>
+    <light type="point" name="nw_room_light">
+      <cast_shadows>false</cast_shadows>
+      <pose>-3.8 3.0 2.4 0 0 0</pose>
+      <diffuse>0.85 0.82 0.75 1</diffuse>
+      <attenuation><range>12</range><constant>0.4</constant><linear>0.08</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+    <light type="point" name="ne_room_light">
+      <cast_shadows>false</cast_shadows>
+      <pose>3.8 3.0 2.4 0 0 0</pose>
+      <diffuse>0.85 0.82 0.75 1</diffuse>
+      <attenuation><range>12</range><constant>0.4</constant><linear>0.08</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+    <light type="point" name="sw_room_light">
+      <cast_shadows>false</cast_shadows>
+      <pose>-3.8 -3.0 2.4 0 0 0</pose>
+      <diffuse>0.85 0.82 0.75 1</diffuse>
+      <attenuation><range>12</range><constant>0.4</constant><linear>0.08</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+    <light type="point" name="se_room_light">
+      <cast_shadows>false</cast_shadows>
+      <pose>3.8 -3.0 2.4 0 0 0</pose>
+      <diffuse>0.85 0.82 0.75 1</diffuse>
+      <attenuation><range>12</range><constant>0.4</constant><linear>0.08</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+
+    <!-- Textured indoor floor slab + high-contrast grid markings for downward optical flow -->
+    <model name="arena_floor">
+      <static>true</static>
+      <link name="floor_link">
+        <collision name="floor_collision">
+          <pose>0 0 -0.05 0 0 0</pose>
+          <geometry><box><size>14.0 12.0 0.10</size></box></geometry>
+          <surface>
+            <friction><ode><mu>1.5</mu><mu2>1.5</mu2></ode></friction>
+          </surface>
+        </collision>
+        <visual name="floor_visual">
+          <pose>0 0 -0.05 0 0 0</pose>
+          <geometry><box><size>14.0 12.0 0.10</size></box></geometry>
+          <material>
+            <ambient>0.38 0.40 0.42 1</ambient>
+            <diffuse>0.46 0.48 0.50 1</diffuse>
+            <specular>0.05 0.05 0.05 1</specular>
+          </material>
+        </visual>
+        <!-- Visual-only optical-flow grid lines (0.5 m spacing along X & Y) -->
+        <visual name="grid_x_m4"><pose>-4 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_m2"><pose>-2 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_m1"><pose>-1 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_p0"><pose>0 0 0.001 0 0 0</pose><geometry><box><size>0.05 10.0 0.002</size></box></geometry><material><ambient>0.80 0.65 0.15 1</ambient><diffuse>0.85 0.70 0.20 1</diffuse></material></visual>
+        <visual name="grid_x_p05"><pose>0.5 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_p1"><pose>1.0 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_p15"><pose>1.5 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_p2"><pose>2.0 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_x_p4"><pose>4.0 0 0.001 0 0 0</pose><geometry><box><size>0.04 10.0 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+
+        <visual name="grid_y_m4"><pose>0 -4 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_y_m2"><pose>0 -2 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_y_m05"><pose>0 -0.5 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_y_p0"><pose>0 0 0.001 0 0 0</pose><geometry><box><size>12.0 0.05 0.002</size></box></geometry><material><ambient>0.80 0.65 0.15 1</ambient><diffuse>0.85 0.70 0.20 1</diffuse></material></visual>
+        <visual name="grid_y_p05"><pose>0 0.5 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_y_p2"><pose>0 2 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+        <visual name="grid_y_p4"><pose>0 4 0.001 0 0 0</pose><geometry><box><size>12.0 0.04 0.002</size></box></geometry><material><ambient>0.18 0.20 0.22 1</ambient><diffuse>0.20 0.22 0.24 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <!-- 12 m x 10 m outer perimeter walls + 4 room partitions + 2 rubble obstacles -->
+    <model name="arena_walls">
+      <static>true</static>
+      <link name="walls_link">
+        <collision name="wall_south_col"><pose>0 -5.06 1.30 0 0 0</pose><geometry><box><size>12.24 0.12 2.60</size></box></geometry></collision>
+        <visual name="wall_south_vis"><pose>0 -5.06 1.30 0 0 0</pose><geometry><box><size>12.24 0.12 2.60</size></box></geometry><material><ambient>0.55 0.54 0.50 1</ambient><diffuse>0.65 0.63 0.58 1</diffuse></material></visual>
+
+        <collision name="wall_north_col"><pose>0 5.06 1.30 0 0 0</pose><geometry><box><size>12.24 0.12 2.60</size></box></geometry></collision>
+        <visual name="wall_north_vis"><pose>0 5.06 1.30 0 0 0</pose><geometry><box><size>12.24 0.12 2.60</size></box></geometry><material><ambient>0.55 0.54 0.50 1</ambient><diffuse>0.65 0.63 0.58 1</diffuse></material></visual>
+
+        <collision name="wall_west_col"><pose>-6.06 0 1.30 0 0 0</pose><geometry><box><size>0.12 10.00 2.60</size></box></geometry></collision>
+        <visual name="wall_west_vis"><pose>-6.06 0 1.30 0 0 0</pose><geometry><box><size>0.12 10.00 2.60</size></box></geometry><material><ambient>0.55 0.54 0.50 1</ambient><diffuse>0.65 0.63 0.58 1</diffuse></material></visual>
+
+        <collision name="wall_east_col"><pose>6.06 0 1.30 0 0 0</pose><geometry><box><size>0.12 10.00 2.60</size></box></geometry></collision>
+        <visual name="wall_east_vis"><pose>6.06 0 1.30 0 0 0</pose><geometry><box><size>0.12 10.00 2.60</size></box></geometry><material><ambient>0.55 0.54 0.50 1</ambient><diffuse>0.65 0.63 0.58 1</diffuse></material></visual>
+
+        <collision name="nw_vert_col"><pose>-1.50 3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry></collision>
+        <visual name="nw_vert_vis"><pose>-1.50 3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="nw_horiz_col"><pose>-3.72 0.94 1.30 0 0 0</pose><geometry><box><size>4.56 0.12 2.60</size></box></geometry></collision>
+        <visual name="nw_horiz_vis"><pose>-3.72 0.94 1.30 0 0 0</pose><geometry><box><size>4.56 0.12 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="ne_vert_col"><pose>1.80 3.70 1.30 0 0 0</pose><geometry><box><size>0.12 2.60 2.60</size></box></geometry></collision>
+        <visual name="ne_vert_vis"><pose>1.80 3.70 1.30 0 0 0</pose><geometry><box><size>0.12 2.60 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="ne_horiz_col"><pose>3.87 1.14 1.30 0 0 0</pose><geometry><box><size>4.26 0.12 2.60</size></box></geometry></collision>
+        <visual name="ne_horiz_vis"><pose>3.87 1.14 1.30 0 0 0</pose><geometry><box><size>4.26 0.12 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="sw_vert_col"><pose>-1.80 -3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry></collision>
+        <visual name="sw_vert_vis"><pose>-1.80 -3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="sw_horiz_col"><pose>-3.87 -0.94 1.30 0 0 0</pose><geometry><box><size>4.26 0.12 2.60</size></box></geometry></collision>
+        <visual name="sw_horiz_vis"><pose>-3.87 -0.94 1.30 0 0 0</pose><geometry><box><size>4.26 0.12 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="se_vert_col"><pose>1.80 -3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry></collision>
+        <visual name="se_vert_vis"><pose>1.80 -3.60 1.30 0 0 0</pose><geometry><box><size>0.12 2.80 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="se_horiz_col"><pose>4.60 -1.14 1.30 0 0 0</pose><geometry><box><size>2.80 0.12 2.60</size></box></geometry></collision>
+        <visual name="se_horiz_vis"><pose>4.60 -1.14 1.30 0 0 0</pose><geometry><box><size>2.80 0.12 2.60</size></box></geometry><material><ambient>0.62 0.60 0.55 1</ambient><diffuse>0.72 0.70 0.64 1</diffuse></material></visual>
+
+        <collision name="rubble_north_col"><pose>-0.40 2.60 0.80 0 0 0</pose><geometry><box><size>0.40 0.40 1.60</size></box></geometry></collision>
+        <visual name="rubble_north_vis"><pose>-0.40 2.60 0.80 0 0 0</pose><geometry><box><size>0.40 0.40 1.60</size></box></geometry><material><ambient>0.45 0.40 0.36 1</ambient><diffuse>0.55 0.48 0.42 1</diffuse></material></visual>
+
+        <collision name="rubble_ne_col"><pose>3.45 2.65 0.80 0 0 0</pose><geometry><box><size>0.50 0.50 1.60</size></box></geometry></collision>
+        <visual name="rubble_ne_vis"><pose>3.45 2.65 0.80 0 0 0</pose><geometry><box><size>0.50 0.50 1.60</size></box></geometry><material><ambient>0.45 0.40 0.36 1</ambient><diffuse>0.55 0.48 0.42 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <include><uri>model://doorway</uri><name>doorway_nw</name><pose>-1.50 1.60 0 0 0 0</pose></include>
+    <include><uri>model://doorway</uri><name>doorway_ne</name><pose>1.80 1.80 0 0 0 0</pose></include>
+    <include><uri>model://doorway</uri><name>doorway_sw</name><pose>-1.80 -1.60 0 0 0 0</pose></include>
+    <include><uri>model://doorway</uri><name>doorway_se</name><pose>2.50 -1.14 0 0 0 1.570796</pose></include>
+
+    <include><uri>model://survivor</uri><name>survivor_01</name><pose>0.8 3.8 0 0 0 -1.570796</pose></include>
+    <include><uri>model://survivor</uri><name>survivor_02</name><pose>-4.2 3.2 0 0 0 0</pose></include>
+    <include><uri>model://survivor</uri><name>survivor_03</name><pose>4.6 3.4 0 0 0 3.141593</pose></include>
+    <include><uri>model://survivor</uri><name>survivor_04</name><pose>-4.0 -3.2 0 0 0 0</pose></include>
+    <include><uri>model://survivor</uri><name>survivor_05</name><pose>4.2 -3.4 0 0 0 3.141593</pose></include>
+    <include><uri>model://survivor</uri><name>survivor_06</name><pose>0.0 -3.8 0 0 0 1.570796</pose></include>
+
+    <!-- G3 sensor-equipped NIDAR quadrotor spawned at central intersection -->
+    <include>
+      <uri>model://nidar_drone_sensors</uri>
+      <name>nidar_drone</name>
+      <pose>0 0 0.145 0 0 0</pose>
+    </include>
+  </world>
+</sdf>

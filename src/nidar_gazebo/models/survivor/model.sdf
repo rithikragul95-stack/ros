@@ -1,0 +1,71 @@
+<?xml version="1.0"?>
+<sdf version="1.10">
+  <model name="survivor">
+    <static>true</static>
+    <link name="body_link">
+      <!-- Single cylinder collision envelope (radius 0.22 m, height 1.55 m) -->
+      <collision name="body_collision">
+        <pose>0 0 0.775 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.22</radius>
+            <length>1.55</length>
+          </cylinder>
+        </geometry>
+      </collision>
+
+      <!-- Legs / trousers (0.0 .. 0.72 m) -->
+      <visual name="legs_visual">
+        <pose>0 0 0.36 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.13</radius>
+            <length>0.72</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.15 0.18 0.24 1</ambient>
+          <diffuse>0.20 0.24 0.32 1</diffuse>
+        </material>
+        <plugin filename="gz-sim-thermal-system" name="gz::sim::systems::Thermal">
+          <temperature>305.15</temperature>
+        </plugin>
+      </visual>
+
+      <!-- High-visibility orange rescue vest torso (0.72 .. 1.30 m) -->
+      <visual name="torso_visual">
+        <pose>0 0 1.01 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.24 0.40 0.58</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.94 0.36 0.08 1</ambient>
+          <diffuse>0.95 0.38 0.08 1</diffuse>
+          <emissive>0.15 0.04 0.01 1</emissive>
+        </material>
+        <plugin filename="gz-sim-thermal-system" name="gz::sim::systems::Thermal">
+          <temperature>310.15</temperature>
+        </plugin>
+      </visual>
+
+      <!-- Head (1.30 .. 1.55 m) -->
+      <visual name="head_visual">
+        <pose>0 0 1.42 0 0 0</pose>
+        <geometry>
+          <sphere>
+            <radius>0.12</radius>
+          </sphere>
+        </geometry>
+        <material>
+          <ambient>0.88 0.72 0.58 1</ambient>
+          <diffuse>0.90 0.75 0.62 1</diffuse>
+        </material>
+        <plugin filename="gz-sim-thermal-system" name="gz::sim::systems::Thermal">
+          <temperature>310.15</temperature>
+        </plugin>
+      </visual>
+    </link>
+  </model>
+</sdf>
