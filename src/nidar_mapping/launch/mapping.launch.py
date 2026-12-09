@@ -18,6 +18,7 @@ def generate_launch_description() -> LaunchDescription:
     )
     use_builtin = LaunchConfiguration("use_builtin_mapper")
     slam_params = LaunchConfiguration("slam_params_file")
+    use_sim_time = LaunchConfiguration("use_sim_time")
 
     slam_node = LifecycleNode(
         package="slam_toolbox",
@@ -25,7 +26,7 @@ def generate_launch_description() -> LaunchDescription:
         name="slam_toolbox",
         namespace="",
         output="screen",
-        parameters=[slam_params, {"use_lifecycle_manager": False}],
+        parameters=[slam_params, {"use_lifecycle_manager": False, "use_sim_time": use_sim_time}],
         condition=UnlessCondition(use_builtin),
     )
 
@@ -57,6 +58,7 @@ def generate_launch_description() -> LaunchDescription:
 
     return LaunchDescription([
         DeclareLaunchArgument("use_builtin_mapper", default_value="false"),
+        DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("slam_params_file", default_value=default_slam),
         slam_node,
         configure_slam,
@@ -66,7 +68,7 @@ def generate_launch_description() -> LaunchDescription:
             executable="mapping_manager_node",
             name="mapping_manager_node",
             output="screen",
-            parameters=[{"use_builtin_mapper": use_builtin}],
+            parameters=[{"use_builtin_mapper": use_builtin, "use_sim_time": use_sim_time}],
         ),
     ])
 

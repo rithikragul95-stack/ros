@@ -1,0 +1,100 @@
+# Centralized Gazebo G5 autonomous mapping and exploration parameters (real SITL + sensors, no mocks)
+/**:
+  ros__parameters:
+    use_sim_time: true
+    mock_mode: false
+    map_frame: "map"
+    odom_frame: "odom"
+    base_footprint_frame: "base_footprint"
+    base_link_frame: "base_link"
+
+lidar_driver_node:
+  ros__parameters:
+    use_sim_time: true
+    mock_mode: false
+    frame_id: "lidar_link"
+    scan_frequency_hz: 10.0
+    range_min_m: 0.18
+    range_max_m: 12.0
+    blind_sectors_deg: []
+
+gz_sensor_bridge_node:
+  ros__parameters:
+    use_sim_time: true
+    thermal_frame_id: "thermal_optical_frame"
+    thermal_kelvin_scale: 0.01
+    flow_frame_id: "flow_rangefinder_link"
+    range_min_m: 0.04
+    range_max_m: 8.0
+    flow_hfov_rad: 0.733038
+    camera_timeout_sec: 1.5
+    thermal_timeout_sec: 1.5
+
+state_estimator_node:
+  ros__parameters:
+    use_sim_time: true
+    publish_rate_hz: 30.0
+    use_lidar_odom: true
+    use_optical_flow: false
+    use_rangefinder_z: true
+    min_altitude_m: 0.05
+    max_altitude_m: 5.0
+
+mavros_bridge_node:
+  ros__parameters:
+    use_sim_time: true
+    mock_mode: false
+    target_altitude_m: 1.2
+    setpoint_rate_hz: 20.0
+    cmd_vel_timeout_sec: 0.5
+    cmd_vel_startup_grace_sec: 2.0
+    stale_setpoint_land_max_attempts: 3
+    stale_setpoint_land_timeout_sec: 6.0
+    mavros_heartbeat_timeout_sec: 2.5
+    pose_timeout_sec: 1.5
+    max_linear_vel_mps: 0.60
+    max_lateral_vel_mps: 0.35
+    max_vertical_vel_mps: 0.30
+    max_angular_vel_rps: 0.80
+    rangefinder_frame_id: "flow_rangefinder_link"
+    rangefinder_timeout_sec: 1.5
+    rangefinder_vertical_altitude_valid: true
+    rangefinder_max_tilt_deg: 20.0
+    optical_flow_timeout_sec: 1.5
+    battery_timeout_sec: 3.0
+    battery_cells: 6
+    battery_capacity_mah: 10000.0
+    battery_warn_voltage: 21.6
+    battery_crit_voltage: 20.7
+    battery_warn_percent: 20.0
+    battery_crit_percent: 12.0
+
+navigator_node:
+  ros__parameters:
+    use_sim_time: true
+    control_rate_hz: 20.0
+    max_linear_vel_mps: 0.35
+    max_lateral_vel_mps: 0.22
+    max_vertical_vel_mps: 0.30
+    max_angular_vel_rps: 0.55
+    inflation_radius_m: 0.35
+    min_obstacle_clearance_m: 0.42
+    emergency_stop_distance_m: 0.30
+    goal_tolerance_m: 0.40
+    goal_timeout_sec: 90.0
+    map_timeout_sec: 12.0
+    scan_timeout_sec: 1.5
+    odom_timeout_sec: 1.5
+    lookahead_check_sec: 0.35
+    trajectory_step_m: 0.10
+
+frontier_explorer_node:
+  ros__parameters:
+    use_sim_time: true
+    min_frontier_cells: 6
+    max_frontier_cluster_cells: 30
+    distance_weight: 1.0
+    gain_weight: 0.15
+    blacklist_radius_m: 0.80
+    robot_clearance_m: 0.35
+    map_timeout_sec: 12.0

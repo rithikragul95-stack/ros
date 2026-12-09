@@ -14,9 +14,11 @@ import numpy as np
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -147,6 +149,7 @@ class FrontierExplorerNode(Node):
         super().__init__("frontier_explorer_node")
 
         self.declare_parameter("map_frame", "map")
+        self.declare_parameter("base_footprint_frame", "base_footprint")
         self.declare_parameter("min_frontier_cells", 6)
         self.declare_parameter("max_frontier_cluster_cells", 30)
         self.declare_parameter("distance_weight", 1.0)
@@ -156,6 +159,8 @@ class FrontierExplorerNode(Node):
         self.declare_parameter("map_timeout_sec", 10.0)
 
         self._map_frame = str(self.get_parameter("map_frame").value)
+        self._footprint_frame = str(self.get_parameter("base_footprint_frame").value)
+        self._use_sim_clock = bool(self.get_parameter("use_sim_time").value)
         self._min_cells = int(self.get_parameter("min_frontier_cells").value)
         self._max_cluster_cells = int(
             self.get_parameter("max_frontier_cluster_cells").value
@@ -167,6 +172,8 @@ class FrontierExplorerNode(Node):
         self._map_timeout = float(self.get_parameter("map_timeout_sec").value)
 
         self._cb_group = ReentrantCallbackGroup()
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self)
         self._latest_map: Optional[OccupancyGrid] = None
         self._last_map_monotonic: Optional[float] = None
         self._map_seq = 0
@@ -214,13 +221,40 @@ class FrontierExplorerNode(Node):
         )
         self.get_logger().info("Frontier explorer initialized (GetNextFrontier + Explore.action).")
 
+    def _explorer_now_sec(self) -> float:
+        if getattr(self, "_use_sim_clock", False):
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
+    def _current_map_xy(self) -> Tuple[float, float]:
+        """Return drone (x, y) in map frame via TF2, falling back to /odom."""
+        tf_buf = getattr(self, "_tf_buffer", None)
+        if tf_buf is not None:
+            try:
+                tf_msg = tf_buf.lookup_transform(
+                    self._map_frame,
+                    getattr(self, "_footprint_frame", "base_footprint"),
+                    rclpy.time.Time(),
+                    timeout=Duration(seconds=0.02),
+                )
+                tr = tf_msg.transform.translation
+                if math.isfinite(tr.x) and math.isfinite(tr.y):
+                    return float(tr.x), float(tr.y)
+            except TransformException:
+                pass
+        if self._latest_odom is not None:
+            p = self._latest_odom.pose.pose.position
+            if math.isfinite(p.x) and math.isfinite(p.y):
+                return float(p.x), float(p.y)
+        return 0.0, 0.0
+
     def _map_cb(self, msg: OccupancyGrid) -> None:
         valid, reason = validate_exploration_map(msg, expected_frame=self._map_frame)
         if not valid:
             self.get_logger().warning(f"Rejected invalid /map in explorer: {reason}")
             return
         self._latest_map = msg
-        self._last_map_monotonic = time.monotonic()
+        self._last_map_monotonic = self._explorer_now_sec()
         self._map_seq += 1
 
     def _odom_cb(self, msg: Odometry) -> None:
@@ -237,7 +271,7 @@ class FrontierExplorerNode(Node):
             self._latest_map,
             expected_frame=self._map_frame,
             last_rx_monotonic=self._last_map_monotonic,
-            now_monotonic=time.monotonic(),
+            now_monotonic=FrontierExplorerNode._explorer_now_sec(self),
             max_age_sec=self._map_timeout,
         )
         if not valid or self._latest_map is None:
@@ -406,8 +440,9 @@ class FrontierExplorerNode(Node):
         blacklist: List[Point] = list(req.blacklist)
         result = Explore.Result()
         feedback = Explore.Feedback()
-        start_s = time.monotonic()
+        start_s = self._explorer_now_sec()
         visited = 0
+        last_visited_pt: Optional[Point] = None
 
         while rclpy.ok():
             if goal_handle.is_cancel_requested:
@@ -426,7 +461,10 @@ class FrontierExplorerNode(Node):
                 result.message = "Target survivor quota reached."
                 return result
 
-            if req.max_duration_sec > 0.0 and (time.monotonic() - start_s) >= req.max_duration_sec:
+            if (
+                req.max_duration_sec > 0.0
+                and (self._explorer_now_sec() - start_s) >= req.max_duration_sec
+            ):
                 goal_handle.succeed()
                 result.success = True
                 result.reason_code = Explore.Result.TIMEOUT
@@ -434,9 +472,21 @@ class FrontierExplorerNode(Node):
                 result.message = "Exploration duration reached."
                 return result
 
-            px = self._latest_odom.pose.pose.position.x if self._latest_odom else 0.0
-            py = self._latest_odom.pose.pose.position.y if self._latest_odom else 0.0
+            px, py = self._current_map_xy()
             target, _size, rem, exhausted = self._select_best_frontier(px, py, blacklist)
+            if (
+                target is not None
+                and last_visited_pt is not None
+                and math.hypot(
+                    target.pose.position.x - last_visited_pt.x,
+                    target.pose.position.y - last_visited_pt.y,
+                )
+                < 0.45
+            ):
+                blacklist.append(last_visited_pt)
+                last_visited_pt = None
+                target, _size, rem, exhausted = self._select_best_frontier(px, py, blacklist)
+
             if target is None:
                 if exhausted:
                     goal_handle.succeed()
@@ -485,7 +535,7 @@ class FrontierExplorerNode(Node):
                     break
                 if (
                     req.max_duration_sec > 0.0
-                    and (time.monotonic() - start_s) >= req.max_duration_sec
+                    and (self._explorer_now_sec() - start_s) >= req.max_duration_sec
                 ) or (
                     req.target_survivor_quota > 0
                     and self._survivor_count >= req.target_survivor_quota
@@ -500,10 +550,15 @@ class FrontierExplorerNode(Node):
             nav_res = res_fut.result().result
             if nav_res.success:
                 visited += 1
-                # Wait briefly for slam_toolbox to publish an updated /map before next frontier query
+                last_visited_pt = target.pose.position
+                # Wait briefly in sim/wall time for slam_toolbox to publish an updated /map
                 prev_seq = self._map_seq
-                wait_end = time.monotonic() + 1.2
-                while rclpy.ok() and self._map_seq == prev_seq and time.monotonic() < wait_end:
+                wait_end = self._explorer_now_sec() + 1.2
+                while (
+                    rclpy.ok()
+                    and self._map_seq == prev_seq
+                    and self._explorer_now_sec() < wait_end
+                ):
                     time.sleep(0.05)
             else:
                 blacklist.append(target.pose.position)

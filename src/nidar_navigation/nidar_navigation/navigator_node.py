@@ -8,10 +8,12 @@ from typing import Dict, List, Optional, Tuple
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from nidar_interfaces.action import NavigateTo
+from nidar_interfaces.msg import FlightState
 import numpy as np
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import (
@@ -21,10 +23,22 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformException, TransformListener
 
 
 def _yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def should_append_trajectory_point(
+    last_xy: Optional[Tuple[float, float]], x: float, y: float, min_step_m: float = 0.10
+) -> bool:
+    """Return True if (x, y) is finite and represents initial takeoff or min_step_m displacement."""
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return False
+    if last_xy is None:
+        return True
+    return math.hypot(x - last_xy[0], y - last_xy[1]) >= max(0.01, float(min_step_m))
 
 
 def validate_occupancy_grid(
@@ -349,6 +363,7 @@ class NavigatorNode(Node):
         super().__init__("navigator_node")
 
         self.declare_parameter("map_frame", "map")
+        self.declare_parameter("base_footprint_frame", "base_footprint")
         self.declare_parameter("control_rate_hz", 20.0)
         self.declare_parameter("max_linear_vel_mps", 0.60)
         self.declare_parameter("max_lateral_vel_mps", 0.35)
@@ -358,12 +373,16 @@ class NavigatorNode(Node):
         self.declare_parameter("min_obstacle_clearance_m", 0.45)
         self.declare_parameter("emergency_stop_distance_m", 0.32)
         self.declare_parameter("goal_tolerance_m", 0.35)
+        self.declare_parameter("goal_timeout_sec", 90.0)
         self.declare_parameter("map_timeout_sec", 10.0)
         self.declare_parameter("scan_timeout_sec", 1.0)
         self.declare_parameter("odom_timeout_sec", 1.0)
         self.declare_parameter("lookahead_check_sec", 0.40)
+        self.declare_parameter("trajectory_step_m", 0.10)
 
         self._map_frame = str(self.get_parameter("map_frame").value)
+        self._footprint_frame = str(self.get_parameter("base_footprint_frame").value)
+        self._use_sim_clock = bool(self.get_parameter("use_sim_time").value)
         self._rate_hz = float(self.get_parameter("control_rate_hz").value)
         self._max_vx = float(self.get_parameter("max_linear_vel_mps").value)
         self._max_vy = float(self.get_parameter("max_lateral_vel_mps").value)
@@ -375,21 +394,30 @@ class NavigatorNode(Node):
             self.get_parameter("emergency_stop_distance_m").value
         )
         self._default_tol = float(self.get_parameter("goal_tolerance_m").value)
+        self._goal_timeout = float(self.get_parameter("goal_timeout_sec").value)
         self._map_timeout = float(self.get_parameter("map_timeout_sec").value)
         self._scan_timeout = float(self.get_parameter("scan_timeout_sec").value)
         self._odom_timeout = float(self.get_parameter("odom_timeout_sec").value)
         self._lookahead_sec = float(self.get_parameter("lookahead_check_sec").value)
+        self._traj_step_m = float(self.get_parameter("trajectory_step_m").value)
 
         self._cb_group = ReentrantCallbackGroup()
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self)
         self._latest_map: Optional[OccupancyGrid] = None
         self._last_map_monotonic: Optional[float] = None
         self._latest_scan: Optional[LaserScan] = None
         self._last_scan_monotonic: Optional[float] = None
         self._pose = (0.0, 0.0, 0.0)
+        self._pose_z = 0.0
         self._has_odom = False
         self._last_odom_monotonic: Optional[float] = None
         self._has_navigated = False
         self._goal_active = False
+        self._flight_armed = False
+        self._takeoff_started = False
+        self._trajectory_poses: List[PoseStamped] = []
+        self._last_traj_xy: Optional[Tuple[float, float]] = None
 
         reliable_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         map_qos = QoSProfile(
@@ -400,6 +428,7 @@ class NavigatorNode(Node):
 
         self._cmd_pub = self.create_publisher(Twist, "/nidar/nav/cmd_vel", reliable_qos)
         self._path_pub = self.create_publisher(Path, "/nidar/nav/global_path", reliable_qos)
+        self._trajectory_pub = self.create_publisher(Path, "/nidar/nav/trajectory", map_qos)
 
         self.create_subscription(
             OccupancyGrid, "/map", self._map_cb, map_qos, callback_group=self._cb_group
@@ -409,6 +438,9 @@ class NavigatorNode(Node):
         )
         self.create_subscription(
             Odometry, "/odom", self._odom_cb, 10, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            FlightState, "/nidar/flight/status", self._flight_status_cb, reliable_qos, callback_group=self._cb_group
         )
 
         self._action_server = ActionServer(
@@ -423,10 +455,66 @@ class NavigatorNode(Node):
         self.create_timer(0.1, self._hover_keepalive_tick, callback_group=self._cb_group)
         self.get_logger().info("Navigator node initialized.")
 
+    def _nav_now_sec(self) -> float:
+        if getattr(self, "_use_sim_clock", False):
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
+    def _resolve_map_pose(self) -> Tuple[float, float, float]:
+        """Return (x, y, yaw) in map frame via TF2, falling back to odom pose."""
+        tf_buf = getattr(self, "_tf_buffer", None)
+        if tf_buf is not None:
+            try:
+                tf_msg = tf_buf.lookup_transform(
+                    self._map_frame,
+                    getattr(self, "_footprint_frame", "base_footprint"),
+                    rclpy.time.Time(),
+                    timeout=Duration(seconds=0.02),
+                )
+                tr = tf_msg.transform.translation
+                rot = tf_msg.transform.rotation
+                if all(math.isfinite(v) for v in (tr.x, tr.y, rot.x, rot.y, rot.z, rot.w)):
+                    return (
+                        float(tr.x),
+                        float(tr.y),
+                        _yaw_from_quat(rot.x, rot.y, rot.z, rot.w),
+                    )
+            except TransformException:
+                pass
+        return self._pose
+
     def _hover_keepalive_tick(self) -> None:
         """Hold hover setpoint between navigation goals once autonomous flight has started."""
         if self._has_navigated and not self._goal_active:
             self._cmd_pub.publish(Twist())
+
+    def _flight_status_cb(self, msg: FlightState) -> None:
+        self._flight_armed = bool(msg.armed)
+        if self._flight_armed and not self._takeoff_started:
+            self._takeoff_started = True
+            self._record_trajectory_point(self._pose[0], self._pose[1], self._pose_z)
+
+    def _record_trajectory_point(self, mx: float, my: float, mz: float) -> None:
+        if not should_append_trajectory_point(self._last_traj_xy, mx, my, self._traj_step_m):
+            return
+        stamp = self.get_clock().now().to_msg()
+        ps = PoseStamped()
+        ps.header.stamp = stamp
+        ps.header.frame_id = self._map_frame
+        ps.pose.position.x = float(mx)
+        ps.pose.position.y = float(my)
+        ps.pose.position.z = float(mz)
+        yaw = self._pose[2]
+        ps.pose.orientation.z = math.sin(0.5 * yaw)
+        ps.pose.orientation.w = math.cos(0.5 * yaw)
+        self._trajectory_poses.append(ps)
+        self._last_traj_xy = (float(mx), float(my))
+
+        traj = Path()
+        traj.header.stamp = stamp
+        traj.header.frame_id = self._map_frame
+        traj.poses = list(self._trajectory_poses)
+        self._trajectory_pub.publish(traj)
 
     def _map_cb(self, msg: OccupancyGrid) -> None:
         valid, reason = validate_occupancy_grid(msg, expected_frame=self._map_frame)
@@ -434,11 +522,11 @@ class NavigatorNode(Node):
             self.get_logger().warning(f"Rejected invalid /map: {reason}")
             return
         self._latest_map = msg
-        self._last_map_monotonic = time.monotonic()
+        self._last_map_monotonic = self._nav_now_sec()
 
     def _scan_cb(self, msg: LaserScan) -> None:
         self._latest_scan = msg
-        self._last_scan_monotonic = time.monotonic()
+        self._last_scan_monotonic = self._nav_now_sec()
 
     def _odom_cb(self, msg: Odometry) -> None:
         p = msg.pose.pose.position
@@ -447,9 +535,15 @@ class NavigatorNode(Node):
             math.isfinite(v) for v in (p.x, p.y, q.x, q.y, q.z, q.w)
         ):
             return
-        self._pose = (p.x, p.y, _yaw_from_quat(q.x, q.y, q.z, q.w))
+        self._pose_z = float(p.z) if math.isfinite(p.z) else 0.0
+        self._pose = (float(p.x), float(p.y), _yaw_from_quat(q.x, q.y, q.z, q.w))
+        self._pose = self._resolve_map_pose()
         self._has_odom = True
-        self._last_odom_monotonic = time.monotonic()
+        self._last_odom_monotonic = self._nav_now_sec()
+        if self._flight_armed or self._has_navigated or self._pose_z >= 0.25:
+            self._takeoff_started = True
+        if self._takeoff_started:
+            self._record_trajectory_point(self._pose[0], self._pose[1], self._pose_z)
 
     def _goal_cb(self, _goal_request) -> GoalResponse:
         return GoalResponse.ACCEPT
@@ -480,7 +574,7 @@ class NavigatorNode(Node):
     def _plan_path(
         self, sx: float, sy: float, gx: float, gy: float
     ) -> Tuple[List[Tuple[float, float]], Optional[np.ndarray], Optional[np.ndarray]]:
-        now_s = time.monotonic()
+        now_s = self._nav_now_sec()
         map_ok, _ = validate_occupancy_grid(
             self._latest_map,
             expected_frame=self._map_frame,
@@ -592,7 +686,7 @@ class NavigatorNode(Node):
             result.message = "Invalid non-finite navigation target."
             return result
 
-        fresh_ok, fresh_err = self._sensors_are_fresh(time.monotonic())
+        fresh_ok, fresh_err = self._sensors_are_fresh(self._nav_now_sec())
         if not fresh_ok:
             self._stop_drone()
             goal_handle.abort()
@@ -601,6 +695,7 @@ class NavigatorNode(Node):
             result.message = f"Cannot start navigation: {fresh_err}"
             return result
 
+        self._pose = self._resolve_map_pose()
         waypoints, blocked_grid, collision_occ = self._plan_path(self._pose[0], self._pose[1], gx, gy)
         if not waypoints:
             self._stop_drone()
@@ -612,7 +707,7 @@ class NavigatorNode(Node):
 
         self._publish_path(waypoints)
         wp_idx = 0
-        last_replan = time.monotonic()
+        last_replan = self._nav_now_sec()
         start_time = last_replan
         dt = 1.0 / max(self._rate_hz, 5.0)
 
@@ -625,8 +720,8 @@ class NavigatorNode(Node):
                 result.message = "Navigation goal canceled."
                 return result
 
-            now_s = time.monotonic()
-            if now_s - start_time > 60.0:
+            now_s = self._nav_now_sec()
+            if now_s - start_time > self._goal_timeout:
                 self._stop_drone()
                 goal_handle.abort()
                 result.success = False
@@ -643,7 +738,7 @@ class NavigatorNode(Node):
                 result.message = f"Navigation aborted: {fresh_err}"
                 return result
 
-            px, py, pyaw = self._pose
+            px, py, pyaw = self._resolve_map_pose()
             dist_goal = math.hypot(gx - px, gy - py)
             if dist_goal <= tol:
                 self._stop_drone()

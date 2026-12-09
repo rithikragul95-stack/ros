@@ -72,8 +72,8 @@ def icp_2d_delta(
     prev_pts: np.ndarray,
     curr_pts: np.ndarray,
     dyaw_prior: float,
-    max_iters: int = 8,
-    max_corr_dist: float = 0.22,
+    max_iters: int = 16,
+    max_corr_dist: float = 0.25,
     dx_prior: float = 0.0,
     dy_prior: float = 0.0,
 ) -> Tuple[float, float, float, bool]:

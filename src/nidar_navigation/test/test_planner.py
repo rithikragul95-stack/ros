@@ -18,6 +18,7 @@ from nidar_navigation.navigator_node import (
     build_planning_grid,
     classify_occupancy_grid,
     grid_to_world,
+    should_append_trajectory_point,
     validate_occupancy_grid,
     world_to_grid,
 )
@@ -143,3 +144,10 @@ def test_navigator_detects_blocked_remaining_path_for_replanning():
     waypoints = [(0.25, 0.55), (1.05, 0.55), (1.55, 0.55)]
     assert NavigatorNode._remaining_path_is_blocked(harness, blocked, waypoints, 0)
     assert not NavigatorNode._remaining_path_is_blocked(harness, blocked, waypoints, 2)
+
+
+def test_trajectory_recording_appends_on_takeoff_and_step_threshold():
+    assert should_append_trajectory_point(None, 0.0, 0.0, 0.10)
+    assert not should_append_trajectory_point((0.0, 0.0), 0.05, 0.05, 0.10)
+    assert should_append_trajectory_point((0.0, 0.0), 0.12, 0.0, 0.10)
+    assert not should_append_trajectory_point((0.0, 0.0), math.nan, 0.5, 0.10)
