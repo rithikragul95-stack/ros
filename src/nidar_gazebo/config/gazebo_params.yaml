@@ -1,0 +1,12 @@
+# Gazebo Jetty simulation parameters for NIDAR
+nidar_gazebo:
+  world_name: "g2_flight_test"
+  drone_model: "nidar_drone"
+  spawn_pose:
+    x: 0.0
+    y: 0.0
+    z: 0.145
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  ardupilot_gazebo_plugin_dir: "/home/yogesh/ardupilot_gazebo/build"

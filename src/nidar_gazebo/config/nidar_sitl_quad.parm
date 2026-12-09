@@ -1,0 +1,44 @@
+# ArduCopter SITL parameters for the 2.60 kg NIDAR Quad-X physical model
+FRAME_CLASS 1
+FRAME_TYPE 1
+
+# Motor PWM range matching ArduPilotPlugin servo_min=1100, servo_max=1900
+MOT_PWM_MIN 1100
+MOT_PWM_MAX 1900
+MOT_SPIN_ARM 0.10
+MOT_SPIN_MIN 0.15
+MOT_THST_HOVER 0.40
+MOT_THST_EXPO 0.65
+
+# Conservative indoor-class rate & attitude gains for 2.60 kg / 10-inch X-quad
+ATC_RAT_RLL_P 0.11
+ATC_RAT_RLL_I 0.11
+ATC_RAT_RLL_D 0.0036
+ATC_RAT_PIT_P 0.11
+ATC_RAT_PIT_I 0.11
+ATC_RAT_PIT_D 0.0036
+ATC_RAT_YAW_P 0.20
+ATC_RAT_YAW_I 0.02
+ATC_ANG_RLL_P 4.5
+ATC_ANG_PIT_P 4.5
+ATC_ANG_YAW_P 4.5
+
+# Gentle climb/descent and indoor speed limits for G2 verification
+WPNAV_SPEED 150
+WPNAV_SPEED_UP 80
+WPNAV_SPEED_DN 60
+LAND_SPEED 40
+
+# 6S 10000mAh LiPo battery telemetry simulation
+BATT_MONITOR 4
+BATT_CAPACITY 10000
+SIM_BATT_VOLTAGE 25.2
+
+# Enable MAVLink telemetry streams at startup for MAVROS2
+SR0_RAW_SENS 20
+SR0_EXT_STAT 2
+SR0_EXTRA1 20
+SR0_EXTRA2 10
+SR0_EXTRA3 10
+SR0_POSITION 20
+SR0_RC_CHAN 5
