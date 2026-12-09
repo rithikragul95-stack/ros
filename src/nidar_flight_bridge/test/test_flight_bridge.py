@@ -477,6 +477,7 @@ class _ControlTickHarness:
         self._last_failsafe_land_attempt = None
         self._heartbeat_fault_reported = False
         self._yaw_fault_reported = False
+        self._rangefinder_fault_reported = False
         self._state_lock = threading.Lock()
         self._mav_cmd_vel_pub = _DummyPublisher()
         self._status_pub = _DummyPublisher()
@@ -861,4 +862,55 @@ def test_takeoff_watchdog_waits_during_climb_then_arms_startup_grace():
     assert not harness._takeoff_in_progress
     assert harness._mode == "GUIDED"
     assert not harness._velocity_failsafe_active
+
+
+def test_stale_rangefinder_mid_flight_blocks_velocity_and_requests_land():
+    harness = _ControlTickHarness(mock_mode=False)
+    pose = PoseStamped()
+    pose.pose.orientation.w = 1.0
+    MavrosBridgeNode._local_pose_cb(harness, pose)
+
+    cmd = Twist()
+    cmd.linear.x = 0.4
+    MavrosBridgeNode._nav_cmd_cb(harness, cmd)
+
+    # Simulate valid rangefinder previously received, then going stale
+    harness._last_range_monotonic = time.monotonic() - 2.0
+    MavrosBridgeNode._control_tick(harness)
+
+    assert harness._mav_cmd_vel_pub.messages == []
+    assert harness.land_requests == 1
+    assert harness._velocity_failsafe_active
+    assert harness._rangefinder_fault_reported
+    assert any("Rangefinder" in msg for msg in harness.errors)
+
+
+def test_sim_clock_watchdogs_follow_ros_sim_time_under_slow_rtf():
+    harness = _ControlTickHarness(mock_mode=False)
+    sim_now_sec = [10.0]
+
+    class _SimClock:
+        def now(self):
+            ns = int(sim_now_sec[0] * 1e9)
+            return SimpleNamespace(nanoseconds=ns, to_msg=lambda: SimpleNamespace(sec=int(sim_now_sec[0]), nanosec=0))
+
+    harness._use_sim_clock = True
+    harness.get_clock = lambda: _SimClock()
+    harness._last_mavros_monotonic = 9.0
+    harness._last_pose_orientation_monotonic = 9.5
+    harness._current_yaw = 0.0
+    harness._guided_session_started_at = 9.0
+
+    # Even after > 3s wall sleep equivalent if sim clock only advanced 1.0s (< 2.5s hb_timeout), FCU stays connected
+    sim_now_sec[0] = 10.2
+    assert MavrosBridgeNode._fcu_connected(harness) is True
+
+    # If sim clock advances past pose_timeout_sec (1.5s) without new pose, stale sensor check blocks & requests LAND
+    sim_now_sec[0] = 11.2
+    cmd = Twist()
+    cmd.linear.x = 0.3
+    MavrosBridgeNode._nav_cmd_cb(harness, cmd)
+    MavrosBridgeNode._control_tick(harness)
+    assert harness._mav_cmd_vel_pub.messages == []
+    assert harness.land_requests == 1
 

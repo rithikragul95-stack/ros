@@ -17,7 +17,7 @@ from sensor_msgs.msg import BatteryState, Imu, Range
 
 try:
     from mavros_msgs.msg import OpticalFlowRad, State as MavrosState
-    from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
+    from mavros_msgs.srv import CommandBool, CommandTOL, SetMode, StreamRate
 
     HAS_MAVROS_MSGS = True
 except ImportError:
@@ -243,6 +243,16 @@ def _heartbeat_is_fresh(
     return math.isfinite(age_sec) and 0.0 <= age_sec < timeout_sec
 
 
+def _sensor_went_stale(
+    last_sensor_sec: Optional[float], now_sec: float, timeout_sec: float
+) -> bool:
+    """Return True if a previously active sensor stream has exceeded its timeout."""
+    if last_sensor_sec is None:
+        return False
+    age_sec = now_sec - last_sensor_sec
+    return not math.isfinite(age_sec) or age_sec < 0.0 or age_sec >= timeout_sec
+
+
 class MavrosBridgeNode(Node):
     """Bridges NIDAR autonomy commands to ArduPilot via MAVROS2 or mock kinematics."""
 
@@ -274,6 +284,7 @@ class MavrosBridgeNode(Node):
         self.declare_parameter("battery_crit_voltage", 20.7)
         self.declare_parameter("battery_warn_percent", 20.0)
         self.declare_parameter("battery_crit_percent", 12.0)
+        self.declare_parameter("fcu_stream_rate_hz", 20)
 
         self._mock_mode = bool(self.get_parameter("mock_mode").value)
         self._rate_hz = float(self.get_parameter("setpoint_rate_hz").value)
@@ -293,6 +304,7 @@ class MavrosBridgeNode(Node):
         self._max_vy = float(self.get_parameter("max_lateral_vel_mps").value)
         self._max_vz = float(self.get_parameter("max_vertical_vel_mps").value)
         self._max_wz = float(self.get_parameter("max_angular_vel_rps").value)
+        self._use_sim_clock = bool(self.get_parameter("use_sim_time").value)
         self._rangefinder_frame_id = str(self.get_parameter("rangefinder_frame_id").value)
         self._rangefinder_timeout = float(
             self.get_parameter("rangefinder_timeout_sec").value
@@ -317,6 +329,7 @@ class MavrosBridgeNode(Node):
         self._crit_v = float(self.get_parameter("battery_crit_voltage").value)
         self._warn_pct = float(self.get_parameter("battery_warn_percent").value)
         self._crit_pct = float(self.get_parameter("battery_crit_percent").value)
+        self._fcu_stream_rate_hz = int(self.get_parameter("fcu_stream_rate_hz").value)
 
         self._cb_group = ReentrantCallbackGroup()
         reliable_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
@@ -347,16 +360,16 @@ class MavrosBridgeNode(Node):
         self._downward_alignment: Optional[float] = 1.0 if self._mock_mode else None
         self._current_yaw: Optional[float] = 0.0 if self._mock_mode else None
         self._last_pose_orientation_monotonic = (
-            time.monotonic() if self._mock_mode else None
+            self._bridge_now_sec() if self._mock_mode else None
         )
         self._last_mavros_time = self.get_clock().now() if self._mock_mode else None
-        self._last_mavros_monotonic = time.monotonic() if self._mock_mode else None
+        self._last_mavros_monotonic = self._bridge_now_sec() if self._mock_mode else None
         self._last_flow_time = None
         self._last_range_time = None
         self._last_flow_monotonic = None
         self._last_range_monotonic = None
         self._rangefinder_sequence = 0
-        self._last_battery_monotonic = time.monotonic() if self._mock_mode else None
+        self._last_battery_monotonic = self._bridge_now_sec() if self._mock_mode else None
         self._last_cmd_vel = Twist()
         self._last_cmd_time: Optional[float] = None
         self._last_cmd_warn_monotonic: Optional[float] = None
@@ -373,6 +386,9 @@ class MavrosBridgeNode(Node):
         self._failsafe_land_fault_reported = False
         self._heartbeat_fault_reported = False
         self._yaw_fault_reported = False
+        self._rangefinder_fault_reported = False
+        self._stream_rate_configured = False
+        self._stream_rate_inflight = False
         self._command_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
@@ -484,6 +500,9 @@ class MavrosBridgeNode(Node):
                 self._land_cli = self.create_client(
                     CommandTOL, "/mavros/cmd/land", callback_group=self._cb_group
                 )
+                self._stream_cli = self.create_client(
+                    StreamRate, "/mavros/set_stream_rate", callback_group=self._cb_group
+                )
 
             self.create_subscription(
                 BatteryState,
@@ -512,8 +531,14 @@ class MavrosBridgeNode(Node):
         )
         self.create_timer(0.5, self._publish_status_and_health, callback_group=self._cb_group)
 
+    def _bridge_now_sec(self) -> float:
+        """Return ROS sim time (s) when use_sim_time is active, else monotonic wall time."""
+        if getattr(self, "_use_sim_clock", False):
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
     def _nav_cmd_cb(self, msg: Twist) -> None:
-        now_s = time.monotonic()
+        now_s = MavrosBridgeNode._bridge_now_sec(self)
         sanitized, clamped, reason = _validate_and_clamp_cmd_vel(
             msg, self._max_vx, self._max_vy, self._max_vz, self._max_wz
         )
@@ -542,6 +567,7 @@ class MavrosBridgeNode(Node):
         was_guided_armed = self._armed and self._mode == "GUIDED"
         self._connected = bool(msg.connected)
         if not self._connected:
+            self._stream_rate_configured = False
             if was_guided_armed:
                 self._guided_session_started_at = None
             return
@@ -549,7 +575,7 @@ class MavrosBridgeNode(Node):
         self._armed = bool(msg.armed)
         self._mode = str(msg.mode)
         self._last_mavros_time = self.get_clock().now()
-        self._last_mavros_monotonic = time.monotonic()
+        self._last_mavros_monotonic = MavrosBridgeNode._bridge_now_sec(self)
         self._heartbeat_fault_reported = False
         is_guided_armed = self._armed and self._mode == "GUIDED"
         if is_guided_armed and (
@@ -565,9 +591,10 @@ class MavrosBridgeNode(Node):
             self._takeoff_deadline = None
         if not self._armed:
             self._reset_stale_setpoint_failsafe()
+            self._rangefinder_fault_reported = False
 
     def _battery_cb(self, msg: BatteryState) -> None:
-        self._last_battery_monotonic = time.monotonic()
+        self._last_battery_monotonic = MavrosBridgeNode._bridge_now_sec(self)
         voltage = float(msg.voltage)
         percentage = float(msg.percentage)
         if not math.isfinite(voltage) or voltage <= 0.1:
@@ -596,8 +623,9 @@ class MavrosBridgeNode(Node):
             if self._orientation_is_fresh() and self._downward_alignment is not None:
                 self._altitude_m *= self._downward_alignment
             self._last_range_time = msg.header.stamp
-            self._last_range_monotonic = time.monotonic()
+            self._last_range_monotonic = MavrosBridgeNode._bridge_now_sec(self)
             self._rangefinder_sequence += 1
+            self._rangefinder_fault_reported = False
 
     def _flow_cb(self, msg) -> None:
         if (
@@ -607,11 +635,11 @@ class MavrosBridgeNode(Node):
         ):
             return
         self._last_flow_time = msg.header.stamp
-        self._last_flow_monotonic = time.monotonic()
+        self._last_flow_monotonic = MavrosBridgeNode._bridge_now_sec(self)
 
     def _local_pose_cb(self, msg: PoseStamped) -> None:
         orientation = msg.pose.orientation
-        now_s = time.monotonic()
+        now_s = MavrosBridgeNode._bridge_now_sec(self)
         alignment = _downward_ray_alignment(
             orientation.x, orientation.y, orientation.z, orientation.w
         )
@@ -635,7 +663,7 @@ class MavrosBridgeNode(Node):
             self._altitude_m = self._range_distance_m * alignment
 
     def _yaw_is_fresh(self, now_sec: Optional[float] = None) -> bool:
-        now = time.monotonic() if now_sec is None else now_sec
+        now = MavrosBridgeNode._bridge_now_sec(self) if now_sec is None else now_sec
         if self._mock_mode:
             return math.isfinite(self._mock_yaw)
         with self._state_lock:
@@ -644,7 +672,7 @@ class MavrosBridgeNode(Node):
         return _yaw_is_fresh(current_yaw, last_pose_monotonic, now, self._pose_timeout)
 
     def _orientation_is_fresh(self, now_sec: Optional[float] = None) -> bool:
-        now = time.monotonic() if now_sec is None else now_sec
+        now = MavrosBridgeNode._bridge_now_sec(self) if now_sec is None else now_sec
         if self._last_pose_orientation_monotonic is None:
             return False
         age_sec = now - self._last_pose_orientation_monotonic
@@ -655,7 +683,7 @@ class MavrosBridgeNode(Node):
         )
 
     def _rangefinder_altitude_is_valid(self, now_sec: Optional[float] = None) -> bool:
-        now = time.monotonic() if now_sec is None else now_sec
+        now = MavrosBridgeNode._bridge_now_sec(self) if now_sec is None else now_sec
         if (
             not self._rangefinder_vertical_altitude_valid
             or self._last_range_monotonic is None
@@ -672,7 +700,7 @@ class MavrosBridgeNode(Node):
         )
 
     def _battery_is_fresh(self, now_sec: Optional[float] = None) -> bool:
-        now = time.monotonic() if now_sec is None else now_sec
+        now = MavrosBridgeNode._bridge_now_sec(self) if now_sec is None else now_sec
         if not self._battery_measurement_valid or self._last_battery_monotonic is None:
             return False
         age_sec = now - self._last_battery_monotonic
@@ -696,9 +724,47 @@ class MavrosBridgeNode(Node):
             or (
                 self._connected
                 and _heartbeat_is_fresh(
-                    self._last_mavros_monotonic, time.monotonic(), self._hb_timeout
+                    self._last_mavros_monotonic, MavrosBridgeNode._bridge_now_sec(self), self._hb_timeout
                 )
             )
+        )
+
+    def _ensure_fcu_stream_rate(self) -> None:
+        """Request ArduPilot telemetry streams automatically once MAVROS connects."""
+        stream_cli = getattr(self, "_stream_cli", None)
+        if (
+            self._mock_mode
+            or not HAS_MAVROS_MSGS
+            or stream_cli is None
+            or not self._fcu_connected()
+            or getattr(self, "_stream_rate_configured", False)
+            or getattr(self, "_stream_rate_inflight", False)
+        ):
+            return
+        if not stream_cli.service_is_ready():
+            return
+        req = StreamRate.Request()
+        req.stream_id = 0
+        req.message_rate = max(1, int(getattr(self, "_fcu_stream_rate_hz", 20)))
+        req.on_off = True
+        try:
+            future = stream_cli.call_async(req)
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning(f"Could not request FCU MAVLink stream rate: {exc}")
+            return
+        self._stream_rate_inflight = True
+        future.add_done_callback(self._on_stream_rate_response)
+
+    def _on_stream_rate_response(self, future) -> None:
+        self._stream_rate_inflight = False
+        try:
+            future.result()
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning(f"FCU MAVLink stream rate request failed: {exc}")
+            return
+        self._stream_rate_configured = True
+        self.get_logger().info(
+            f"Requested ArduPilot MAVLink telemetry streams at {getattr(self, '_fcu_stream_rate_hz', 20)} Hz."
         )
 
     def _call_sync(self, client, req, deadline: float, stage: str) -> Tuple[Optional[object], str]:
@@ -812,7 +878,7 @@ class MavrosBridgeNode(Node):
             self._mock_target_z = alt
             self._takeoff_in_progress = True
             self._takeoff_target_alt = alt
-            self._takeoff_deadline = deadline
+            self._takeoff_deadline = MavrosBridgeNode._bridge_now_sec(self) + timeout_sec
             res.success = True
             res.message = (
                 f"Mock takeoff initiated to {alt:.2f} m; monitor flight telemetry for completion"
@@ -870,7 +936,7 @@ class MavrosBridgeNode(Node):
 
         self._takeoff_in_progress = True
         self._takeoff_target_alt = alt
-        self._takeoff_deadline = deadline
+        self._takeoff_deadline = MavrosBridgeNode._bridge_now_sec(self) + timeout_sec
         takeoff_request = CommandTOL.Request()
         takeoff_request.altitude = alt
         takeoff_response, error = self._call_sync(
@@ -1058,7 +1124,7 @@ class MavrosBridgeNode(Node):
 
     def _control_tick(self) -> None:
         cmd = Twist()
-        now_s = time.monotonic()
+        now_s = MavrosBridgeNode._bridge_now_sec(self)
         if self._armed and self._mode == "GUIDED":
             if self._guided_session_started_at is None:
                 self._guided_session_started_at = now_s
@@ -1159,6 +1225,23 @@ class MavrosBridgeNode(Node):
                     self._request_stale_setpoint_land()
                 return
 
+            if (
+                self._mode == "GUIDED"
+                and self._rangefinder_vertical_altitude_valid
+                and _sensor_went_stale(
+                    self._last_range_monotonic, now_s, self._rangefinder_timeout
+                )
+            ):
+                if not getattr(self, "_rangefinder_fault_reported", False):
+                    self.get_logger().error(
+                        "Rangefinder /mavros/rangefinder/rangefinder went stale in flight; "
+                        "blocking velocity commands and requesting LAND."
+                    )
+                    self._rangefinder_fault_reported = True
+                self._activate_stale_setpoint_failsafe()
+                self._request_stale_setpoint_land()
+                return
+
             if not _should_publish_velocity(
                 self._armed,
                 self._mode,
@@ -1224,15 +1307,16 @@ class MavrosBridgeNode(Node):
         self._range_distance_m = float(max(0.08, self._mock_z))
         self._downward_alignment = 1.0
         self._current_yaw = self._mock_yaw
-        self._last_pose_orientation_monotonic = time.monotonic()
+        now_now_sec = MavrosBridgeNode._bridge_now_sec(self)
+        self._last_pose_orientation_monotonic = now_now_sec
         self._last_mavros_time = now
-        self._last_mavros_monotonic = time.monotonic()
+        self._last_mavros_monotonic = now_now_sec
         self._last_flow_time = now
-        self._last_flow_monotonic = time.monotonic()
+        self._last_flow_monotonic = now_now_sec
         self._last_range_time = now.to_msg()
-        self._last_range_monotonic = time.monotonic()
+        self._last_range_monotonic = now_now_sec
         self._rangefinder_sequence += 1
-        self._last_battery_monotonic = time.monotonic()
+        self._last_battery_monotonic = now_now_sec
         self._battery_measurement_valid = True
         self._publish_mock_sensors(now.to_msg(), cmd, dt)
 
@@ -1281,9 +1365,11 @@ class MavrosBridgeNode(Node):
     def _publish_status_and_health(self) -> None:
         now = self.get_clock().now()
         stamp = now.to_msg()
-        now_monotonic = time.monotonic()
+        now_monotonic = MavrosBridgeNode._bridge_now_sec(self)
 
         connected_now = self._fcu_connected()
+        if getattr(self, "_stream_cli", None) is not None:
+            MavrosBridgeNode._ensure_fcu_stream_rate(self)
 
         flow_ok = (
             self._last_flow_monotonic is not None
