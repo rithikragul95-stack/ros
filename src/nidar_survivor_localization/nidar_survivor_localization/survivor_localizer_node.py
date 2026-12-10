@@ -82,6 +82,8 @@ class SurvivorLocalizerNode(Node):
         self.declare_parameter("max_survivors", 6)
         self.declare_parameter("default_range_m", 2.8)
         self.declare_parameter("assumed_person_height_m", 1.5)
+        self.declare_parameter("min_bbox_height_px", 12)
+        self.declare_parameter("max_detection_range_m", 5.5)
         self.declare_parameter("log_dir", "logs")
 
         self._map_frame = str(self.get_parameter("map_frame").value)
@@ -90,6 +92,8 @@ class SurvivorLocalizerNode(Node):
         self._max_survivors = int(self.get_parameter("max_survivors").value)
         self._default_range = float(self.get_parameter("default_range_m").value)
         self._person_height_m = float(self.get_parameter("assumed_person_height_m").value)
+        self._min_bbox_h = int(self.get_parameter("min_bbox_height_px").value)
+        self._max_range_m = float(self.get_parameter("max_detection_range_m").value)
         self._log_dir = Path(str(self.get_parameter("log_dir").value))
 
         self._session_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -211,11 +215,16 @@ class SurvivorLocalizerNode(Node):
         ray_norm: float = 1.0,
     ) -> float:
         wall_bound = self._estimate_wall_bound_from_scan_or_map(ox, oy, dx, dy)
-        bbox_depth = estimate_bbox_range_m(bbox_h, fy, self._person_height_m)
+        max_r = getattr(self, "_max_range_m", 5.5)
+        bbox_depth = estimate_bbox_range_m(
+            bbox_h, fy, self._person_height_m, max_range_m=max_r
+        )
         bbox_est = (bbox_depth * ray_norm) if bbox_depth is not None else None
         if bbox_est is not None and wall_bound is not None:
-            # Clamp far/low-res bbox estimates or consistent walls without truncating doorway views
-            if (bbox_h > 0 and bbox_h <= 42) or wall_bound >= 0.65 * bbox_est:
+            # Clamp consistent walls or far back-walls without truncating doorway jambs
+            if wall_bound >= 0.65 * bbox_est or (
+                bbox_h > 0 and bbox_h <= 42 and wall_bound >= 2.5
+            ):
                 return max(0.5, min(bbox_est, wall_bound))
             return bbox_est
         if bbox_est is not None:
@@ -351,7 +360,7 @@ class SurvivorLocalizerNode(Node):
         for det in msg.detections:
             if (
                 det.bbox_w <= 0
-                or det.bbox_h <= 0
+                or det.bbox_h < getattr(self, "_min_bbox_h", 12)
                 or not math.isfinite(det.fused_confidence)
                 or det.fused_confidence <= 0.0
             ):

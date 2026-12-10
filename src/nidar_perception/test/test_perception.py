@@ -101,12 +101,21 @@ def test_detect_fallback_survivors_splits_multiple_and_rejects_noise():
     img[210:350, 480:550] = (25, 95, 240)
     # Tiny speckle noise (should be ignored)
     img[20:24, 20:24] = (25, 95, 240)
+    # Gray corridor wall and brown wood door frame (must be rejected)
+    img[100:260, 260:320] = (140, 140, 140)
+    img[100:260, 350:400] = (50, 80, 110)
 
     dets = detect_fallback_survivors(img)
     assert len(dets) == 2
     xs = sorted(d[0] for d in dets)
     assert xs[0] < 130
     assert xs[1] > 450
+
+    # Shaded orange rescue vest at ~4m distance (~16x36 px, R=150) must still be detected
+    shaded = np.full((576, 720, 3), 70, dtype=np.uint8)
+    shaded[260:296, 350:366] = (18, 65, 155)
+    shaded_dets = detect_fallback_survivors(shaded)
+    assert len(shaded_dets) == 1
 
 
 def test_evaluate_thermal_roi_and_fusion():

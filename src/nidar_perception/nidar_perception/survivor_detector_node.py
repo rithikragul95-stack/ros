@@ -99,8 +99,14 @@ def detect_fallback_survivors(bgr: np.ndarray) -> List[Tuple[int, int, int, int,
     b = bgr[:, :, 0].astype(np.int16)
     g = bgr[:, :, 1].astype(np.int16)
     r = bgr[:, :, 2].astype(np.int16)
-    mask = ((r > 180) & (g < 140) & (b < 80)).astype(np.uint8)
-    if int(np.count_nonzero(mask)) < 120:
+    mask = (
+        (r > 135)
+        & (g < 150)
+        & (b < 90)
+        & ((r - g) >= 55)
+        & ((r - b) >= 85)
+    ).astype(np.uint8)
+    if int(np.count_nonzero(mask)) < 80:
         return []
 
     boxes: List[Tuple[int, int, int, int, int]] = []
@@ -148,7 +154,7 @@ def detect_fallback_survivors(bgr: np.ndarray) -> List[Tuple[int, int, int, int,
 
     detections: List[Tuple[int, int, int, int, float, str]] = []
     for x0, y0, bw, bh, area in boxes:
-        if area < 120 or bw < 12 or bh < 20:
+        if area < 80 or bw < 10 or bh < 16:
             continue
         aspect = float(bw) / float(max(bh, 1))
         if not (0.15 <= aspect <= 2.5):
@@ -294,6 +300,7 @@ class SurvivorDetectorNode(Node):
         self._rgb_hfov = math.radians(float(self.get_parameter("rgb_hfov_deg").value))
         self._therm_hfov = math.radians(float(self.get_parameter("thermal_hfov_deg").value))
         self._thermal_timeout = float(self.get_parameter("thermal_timeout_sec").value)
+        self._use_sim_clock = bool(self.get_parameter("use_sim_time").value)
 
         self._hailo = _HailoDetectorBackend(hef_path, self._rgb_thresh)
         self._latest_thermal: Optional[ThermalFrame] = None
@@ -321,6 +328,11 @@ class SurvivorDetectorNode(Node):
         mode_str = "HailoRT HEF" if self._hailo.available else "Color/Contour Fallback"
         self.get_logger().info(f"Perception initialized using backend: {mode_str}.")
 
+    def _det_now_sec(self) -> float:
+        if getattr(self, "_use_sim_clock", False):
+            return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
+
     def _thermal_cb(self, msg: ThermalFrame) -> None:
         if (
             msg.width <= 0
@@ -329,10 +341,10 @@ class SurvivorDetectorNode(Node):
         ):
             return
         self._latest_thermal = msg
-        self._last_thermal_monotonic = time.monotonic()
+        self._last_thermal_monotonic = self._det_now_sec()
 
     def _thermal_is_fresh(self, now_s: Optional[float] = None) -> bool:
-        now = time.monotonic() if now_s is None else now_s
+        now = self._det_now_sec() if now_s is None else now_s
         if self._latest_thermal is None or self._last_thermal_monotonic is None:
             return False
         age = now - self._last_thermal_monotonic

@@ -144,6 +144,22 @@ def test_range_bounded_by_map_and_scan(tmp_path: Path):
             ray_norm=1.287,
         )
         assert r_slant == pytest.approx(4.2 * 1.287, abs=0.05)
+
+        # Doorway jamb near (1.5, 0) must not truncate a far survivor seen through doorway (bbox_h=32 -> ~4.6m)
+        for gy in range(20):
+            data[gy * 20 + 13] = 100
+        grid.data = data
+        node._map_cb(grid)
+        node._person_height_m = 0.58
+        r_doorway = node._estimate_range(
+            ox=0.0,
+            oy=0.0,
+            dx=1.0,
+            dy=0.0,
+            bbox_h=32,
+            fy=252.0,
+        )
+        assert r_doorway > 4.0
     finally:
         if node is not None:
             node.destroy_node()
@@ -159,6 +175,7 @@ def test_dedup_confirm_merge_max_survivors_and_logging(tmp_path: Path):
         node._min_obs = 3
         node._max_survivors = 6
         node._dedup_radius = 1.5
+        node._min_bbox_h = 26
 
         confirmed_msgs: list[SurvivorArray] = []
         marker_msgs: list[MarkerArray] = []
@@ -177,6 +194,16 @@ def test_dedup_confirm_merge_max_survivors_and_logging(tmp_path: Path):
         # Provide CameraInfo and odom at (0, 0) facing +x (yaw=0)
         node._cam_info_cb(_make_camera_info())
         node._odom_cb(_make_odom(0.0, 0.0, yaw=0.0, sec=10))
+
+        # Far cross-room detections below min_bbox_height_px (18 < 26) must be ignored
+        for k in range(5):
+            node._det_cb(
+                _make_detection_array(
+                    [{'bbox_x': 350, 'bbox_y': 260, 'bbox_w': 14, 'bbox_h': 18}],
+                    sec=5 + k,
+                )
+            )
+        assert len(node._clusters) == 0
 
         # 3 observations near same location -> should produce 1 confirmed SURV-001
         for k in range(3):

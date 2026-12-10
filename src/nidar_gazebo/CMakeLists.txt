@@ -23,6 +23,7 @@ if(BUILD_TESTING)
     ament_add_pytest_test(test_gz_sensor_bridge test/test_gz_sensor_bridge.py)
     ament_add_pytest_test(test_g4_integration test/test_g4_integration.py)
     ament_add_pytest_test(test_g5_exploration test/test_g5_exploration.py)
+    ament_add_pytest_test(test_g6_survivor_exploration test/test_g6_survivor_exploration.py)
   endif()
 endif()
 

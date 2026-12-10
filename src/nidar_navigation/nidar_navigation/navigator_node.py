@@ -379,6 +379,8 @@ class NavigatorNode(Node):
         self.declare_parameter("odom_timeout_sec", 1.0)
         self.declare_parameter("lookahead_check_sec", 0.40)
         self.declare_parameter("trajectory_step_m", 0.10)
+        self.declare_parameter("pan_on_goal_arrival", False)
+        self.declare_parameter("pan_angular_vel_rps", 0.70)
 
         self._map_frame = str(self.get_parameter("map_frame").value)
         self._footprint_frame = str(self.get_parameter("base_footprint_frame").value)
@@ -400,6 +402,8 @@ class NavigatorNode(Node):
         self._odom_timeout = float(self.get_parameter("odom_timeout_sec").value)
         self._lookahead_sec = float(self.get_parameter("lookahead_check_sec").value)
         self._traj_step_m = float(self.get_parameter("trajectory_step_m").value)
+        self._pan_on_arrival = bool(self.get_parameter("pan_on_goal_arrival").value)
+        self._pan_wz = float(self.get_parameter("pan_angular_vel_rps").value)
 
         self._cb_group = ReentrantCallbackGroup()
         self._tf_buffer = Buffer()
@@ -661,6 +665,35 @@ class NavigatorNode(Node):
     def _stop_drone(self) -> None:
         self._cmd_pub.publish(Twist())
 
+    def _perform_arrival_pan(self, goal_handle, dt: float) -> bool:
+        """Rotate 360 deg in place so forward RGB/thermal sensors inspect all room directions."""
+        pan_wz = min(abs(self._pan_wz), self._max_wz)
+        if pan_wz <= 1e-3:
+            return True
+        _, _, prev_yaw = self._resolve_map_pose()
+        swept = 0.0
+        start_s = self._nav_now_sec()
+        max_dur = (2.0 * math.pi / pan_wz) + 3.0
+        target_sweep = 2.0 * math.pi - 0.15
+        while rclpy.ok() and swept < target_sweep and (self._nav_now_sec() - start_s) < max_dur:
+            if goal_handle.is_cancel_requested:
+                return False
+            fresh_ok, _ = self._sensors_are_fresh(self._nav_now_sec())
+            if not fresh_ok:
+                break
+            _, _, min_obs, _ = self._compute_repulsive_vector()
+            cmd = Twist()
+            if not (math.isfinite(min_obs) and min_obs < self._emergency_stop_dist):
+                cmd.angular.z = pan_wz
+            self._cmd_pub.publish(cmd)
+            _, _, cur_yaw = self._resolve_map_pose()
+            dyaw = math.atan2(math.sin(cur_yaw - prev_yaw), math.cos(cur_yaw - prev_yaw))
+            swept += abs(dyaw)
+            prev_yaw = cur_yaw
+            time.sleep(dt)
+        self._stop_drone()
+        return True
+
     def _execute_goal(self, goal_handle):
         self._has_navigated = True
         self._goal_active = True
@@ -741,6 +774,15 @@ class NavigatorNode(Node):
             px, py, pyaw = self._resolve_map_pose()
             dist_goal = math.hypot(gx - px, gy - py)
             if dist_goal <= tol:
+                if getattr(self, "_pan_on_arrival", False) and self._pan_wz > 0.0:
+                    pan_ok = self._perform_arrival_pan(goal_handle, dt)
+                    if not pan_ok:
+                        self._stop_drone()
+                        goal_handle.canceled()
+                        result.success = False
+                        result.reason_code = NavigateTo.Result.PREEMPTED
+                        result.message = "Navigation goal canceled during perception sweep."
+                        return result
                 self._stop_drone()
                 goal_handle.succeed()
                 result.success = True

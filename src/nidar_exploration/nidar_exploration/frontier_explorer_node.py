@@ -157,6 +157,7 @@ class FrontierExplorerNode(Node):
         self.declare_parameter("blacklist_radius_m", 0.8)
         self.declare_parameter("robot_clearance_m", 0.45)
         self.declare_parameter("map_timeout_sec", 10.0)
+        self.declare_parameter("initial_perception_pan", False)
 
         self._map_frame = str(self.get_parameter("map_frame").value)
         self._footprint_frame = str(self.get_parameter("base_footprint_frame").value)
@@ -170,6 +171,7 @@ class FrontierExplorerNode(Node):
         self._bl_radius = float(self.get_parameter("blacklist_radius_m").value)
         self._clearance = float(self.get_parameter("robot_clearance_m").value)
         self._map_timeout = float(self.get_parameter("map_timeout_sec").value)
+        self._initial_pan = bool(self.get_parameter("initial_perception_pan").value)
 
         self._cb_group = ReentrantCallbackGroup()
         self._tf_buffer = Buffer()
@@ -443,6 +445,27 @@ class FrontierExplorerNode(Node):
         start_s = self._explorer_now_sec()
         visited = 0
         last_visited_pt: Optional[Point] = None
+
+        if getattr(self, "_initial_pan", False) and self._nav_client.wait_for_server(timeout_sec=3.0):
+            px0, py0 = self._current_map_xy()
+            pan_goal = NavigateTo.Goal()
+            pan_goal.target_pose.header.stamp = self.get_clock().now().to_msg()
+            pan_goal.target_pose.header.frame_id = self._map_frame
+            pan_goal.target_pose.pose.position.x = px0
+            pan_goal.target_pose.pose.position.y = py0
+            pan_goal.target_pose.pose.position.z = 1.2
+            pan_goal.target_pose.pose.orientation.w = 1.0
+            pan_goal.goal_tolerance_m = 0.50
+            pan_goal.allow_replan = False
+            send_pan = self._nav_client.send_goal_async(pan_goal)
+            while rclpy.ok() and not send_pan.done() and not goal_handle.is_cancel_requested:
+                time.sleep(0.05)
+            if send_pan.done():
+                pan_handle = send_pan.result()
+                if pan_handle.accepted:
+                    pan_res_fut = pan_handle.get_result_async()
+                    while rclpy.ok() and not pan_res_fut.done() and not goal_handle.is_cancel_requested:
+                        time.sleep(0.1)
 
         while rclpy.ok():
             if goal_handle.is_cancel_requested:
