@@ -1,16 +1,18 @@
 """Top-level 8-phase mission manager finite state machine for NIDAR."""
 
+import csv
 from datetime import datetime
 import json
 import math
 from pathlib import Path
 import time
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from geometry_msgs.msg import Point, PoseStamped
-from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from nidar_interfaces.action import NavigateTo
 from nidar_interfaces.msg import (
+    ComponentHealth,
     FlightState,
     MissionStatus,
     SurvivorArray,
@@ -26,9 +28,13 @@ from nidar_interfaces.srv import (
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
 
 
 def _landing_contact_evidence(
@@ -148,6 +154,47 @@ def _safety_recovery_action(
     return "WAIT"
 
 
+def _compute_distance_to_home(px: float, py: float, hx: float, hy: float) -> float:
+    """Compute planar Euclidean distance from current pose to recorded home."""
+    if not all(math.isfinite(v) for v in (px, py, hx, hy)):
+        return math.inf
+    return math.hypot(px - hx, py - hy)
+
+
+def _compute_path_length_m(points: List[Tuple[float, float]]) -> float:
+    """Compute cumulative 2D Euclidean length of a trajectory in meters."""
+    if len(points) < 2:
+        return 0.0
+    total = 0.0
+    for i in range(1, len(points)):
+        x0, y0 = points[i - 1]
+        x1, y1 = points[i]
+        if all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+            total += math.hypot(x1 - x0, y1 - y0)
+    return float(total)
+
+
+def _evaluate_gcs_comms_failsafe(
+    action: str,
+    gcs_status: Optional[int],
+    gcs_received_at_sec: Optional[float],
+    now_sec: float,
+    timeout_sec: float,
+) -> Tuple[bool, str]:
+    """Return (triggered, reason) when GCS communication is configured as safety-critical."""
+    norm_action = str(action).upper()
+    if norm_action not in ("RETURN_HOME", "LAND"):
+        return False, ""
+    if gcs_received_at_sec is None:
+        return False, ""
+    age_sec = now_sec - gcs_received_at_sec
+    if not math.isfinite(age_sec) or age_sec < 0.0 or age_sec > timeout_sec:
+        return True, f"GCS communication heartbeat timed out ({age_sec:.1f}s)"
+    if gcs_status == int(ComponentHealth.ERROR):
+        return True, "GCS link health entered ERROR state"
+    return False, ""
+
+
 class MissionManagerNode(Node):
     """Coordinates initialization, takeoff, exploration, marking, failsafes, and RTL."""
 
@@ -158,6 +205,7 @@ class MissionManagerNode(Node):
         self.declare_parameter("init_timeout_sec", 30.0)
         self.declare_parameter("takeoff_altitude_m", 1.2)
         self.declare_parameter("takeoff_timeout_sec", 20.0)
+        self.declare_parameter("takeoff_arm_retry_window_sec", 0.0)
         self.declare_parameter("takeoff_altitude_tolerance_m", 0.15)
         self.declare_parameter("takeoff_confirmation_samples", 3)
         self.declare_parameter("flight_status_timeout_sec", 2.0)
@@ -180,11 +228,19 @@ class MissionManagerNode(Node):
         self.declare_parameter("battery_crit_percent", 12.0)
         self.declare_parameter("maps_dir", "maps")
         self.declare_parameter("logs_dir", "logs")
+        self.declare_parameter("map_frame", "map")
+        self.declare_parameter("base_footprint_frame", "base_footprint")
+        self.declare_parameter("initial_perception_pan", False)
+        self.declare_parameter("gcs_comms_failsafe_action", "NONE")
+        self.declare_parameter("gcs_comms_timeout_sec", 6.0)
 
         self._auto_start = bool(self.get_parameter("auto_start_after_ready").value)
         self._init_timeout = float(self.get_parameter("init_timeout_sec").value)
         self._takeoff_alt = float(self.get_parameter("takeoff_altitude_m").value)
         self._takeoff_timeout = float(self.get_parameter("takeoff_timeout_sec").value)
+        self._takeoff_arm_retry_window = float(
+            self.get_parameter("takeoff_arm_retry_window_sec").value
+        )
         self._takeoff_alt_tolerance = float(
             self.get_parameter("takeoff_altitude_tolerance_m").value
         )
@@ -226,8 +282,17 @@ class MissionManagerNode(Node):
         self._warn_pct = float(self.get_parameter("battery_warn_percent").value)
         self._crit_pct = float(self.get_parameter("battery_crit_percent").value)
         self._logs_dir = Path(str(self.get_parameter("logs_dir").value))
+        self._map_frame = str(self.get_parameter("map_frame").value)
+        self._footprint_frame = str(self.get_parameter("base_footprint_frame").value)
+        self._initial_perception_pan = bool(self.get_parameter("initial_perception_pan").value)
+        self._gcs_comms_failsafe_action = str(
+            self.get_parameter("gcs_comms_failsafe_action").value
+        ).upper()
+        self._gcs_comms_timeout = float(self.get_parameter("gcs_comms_timeout_sec").value)
 
         self._cb_group = ReentrantCallbackGroup()
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self)
 
         self._state = "INIT"
         self._mission_outcome = "ACTIVE"
@@ -240,23 +305,39 @@ class MissionManagerNode(Node):
         self._state_entered_at = time.monotonic()
 
         self._system_health: Optional[SystemHealth] = None
+        self._gcs_health_status: Optional[int] = None
+        self._gcs_health_received_at: Optional[float] = None
+        self._gcs_failsafe_triggered = False
         self._flight_status: Optional[FlightState] = None
         self._flight_status_received_at: Optional[float] = None
         self._odom: Optional[Odometry] = None
         self._odom_received_at: Optional[float] = None
+        self._home_pose: Optional[Tuple[float, float, float]] = None
         self._coverage_pct = 0.0
         self._survivor_count = 0
+        self._latest_survivors: List[Any] = []
+        self._remaining_frontiers = 0
+        self._frontiers_visited = 0
+        self._trajectory_point_count = 0
+        self._trajectory_length_m = 0.0
         self._blacklist: List[Point] = []
+        self._events: List[Dict[str, Any]] = []
 
         self._takeoff_requested = False
         self._takeoff_accepted = False
         self._takeoff_future = None
         self._takeoff_response_deadline: Optional[float] = None
+        self._takeoff_retry_at = 0.0
         self._takeoff_altitude_sample_count = 0
         self._last_takeoff_range_sequence = 0
         self._frontier_inflight = False
         self._nav_inflight = False
         self._nav_goal_handle = None
+        self._nav_goal_seq = 0
+        self._active_nav_seq: Optional[int] = None
+        self._intentionally_canceled_seqs: Set[int] = set()
+        self._initial_pan_done = False
+        self._initial_pan_seq: Optional[int] = None
         self._rtl_nav_sent = False
         self._land_requested = False
         self._land_future = None
@@ -274,6 +355,9 @@ class MissionManagerNode(Node):
         self._last_recovery_blocked_mode = ""
         self._preflight_fault_reported = False
         self._summary_saved = False
+        self._summary_file_path: Optional[Path] = None
+        self._saved_summary_payload: Optional[Dict[str, Any]] = None
+        self._saved_map_path: str = ""
         self._goal_seq = 0
         self._validate_safety_parameters()
 
@@ -287,9 +371,18 @@ class MissionManagerNode(Node):
         self._status_pub = self.create_publisher(
             MissionStatus, "/nidar/mission/status", latched_qos
         )
+        self._home_pose_pub = self.create_publisher(
+            PoseStamped, "/nidar/mission/home_pose", latched_qos
+        )
+        self._summary_pub = self.create_publisher(
+            String, "/nidar/mission/summary", latched_qos
+        )
 
         self.create_subscription(
             SystemHealth, "/nidar/system/health", self._health_cb, reliable_qos, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            ComponentHealth, "/nidar/health/gcs", self._gcs_health_cb, reliable_qos, callback_group=self._cb_group
         )
         self.create_subscription(
             FlightState, "/nidar/flight/status", self._flight_cb, reliable_qos, callback_group=self._cb_group
@@ -299,6 +392,12 @@ class MissionManagerNode(Node):
         )
         self.create_subscription(
             OccupancyGrid, "/map", self._map_cb, latched_qos, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            MarkerArray, "/nidar/exploration/frontiers", self._frontiers_cb, latched_qos, callback_group=self._cb_group
+        )
+        self.create_subscription(
+            NavPath, "/nidar/nav/trajectory", self._traj_cb, latched_qos, callback_group=self._cb_group
         )
         self.create_subscription(
             SurvivorArray,
@@ -335,6 +434,28 @@ class MissionManagerNode(Node):
         if new_state == self._state:
             return
         self.get_logger().info(f"FSM transition: {self._state} -> {new_state} ({reason})")
+        events = getattr(self, "_events", None)
+        if events is not None:
+            started = getattr(self, "_flight_started_at", None)
+            events.append({
+                "elapsed_sec": round(time.monotonic() - started, 2) if started is not None else 0.0,
+                "from_state": self._state,
+                "to_state": new_state,
+                "reason": reason,
+            })
+        if reason and (
+            new_state in (
+                "SAFE_COMPLETE",
+                "LANDING",
+                "LANDING_RECOVERY",
+                "FLIGHT_SAFETY_UNCONFIRMED",
+                "COMPLETED",
+                "FAILED",
+            )
+        ) and not self._completion_reason:
+            self._completion_reason = reason
+        if new_state in ("LANDING", "SAFE_COMPLETE", "FAILED", "LANDING_RECOVERY", "FLIGHT_SAFETY_UNCONFIRMED"):
+            self._paused = False
         if new_state == "LANDING":
             self._landing_stage = "LAND_REQUEST_PENDING"
             self._flight_safety_state = "LANDING"
@@ -355,6 +476,8 @@ class MissionManagerNode(Node):
             self._landing_fault_reported = False
             self._safety_recovery_attempted = False
         elif new_state == "TAKEOFF":
+            if getattr(self, "_home_pose", None) is None and hasattr(self, "_record_home_pose_if_needed"):
+                self._record_home_pose_if_needed()
             self._takeoff_altitude_sample_count = 0
             self._last_takeoff_range_sequence = (
                 self._flight_status.rangefinder_sequence
@@ -388,14 +511,16 @@ class MissionManagerNode(Node):
             self._mission_outcome = "COMPLETED"
             self._flight_safety_state = "LANDED"
             self._landing_stage = "COMPLETED"
+            if hasattr(self, "_logs_dir") and hasattr(self, "_finalize_mission"):
+                self._finalize_mission()
         elif new_state == "FAILED":
             self._mission_outcome = "FAILED"
             if self._state in ("LANDING", "LANDING_RECOVERY"):
                 self._landing_stage = "FAILED"
+            if hasattr(self, "_logs_dir") and hasattr(self, "_finalize_mission"):
+                self._finalize_mission()
         self._state = new_state
         self._state_entered_at = time.monotonic()
-        if reason and not self._completion_reason:
-            self._completion_reason = reason
 
     def _validate_safety_parameters(self) -> None:
         positive = {
@@ -430,6 +555,77 @@ class MissionManagerNode(Node):
 
     def _health_cb(self, msg: SystemHealth) -> None:
         self._system_health = msg
+        for comp in msg.components:
+            if comp.component_name == "gcs":
+                self._gcs_health_status = int(comp.status)
+                if int(comp.status) != int(ComponentHealth.UNKNOWN):
+                    self._gcs_health_received_at = time.monotonic()
+
+    def _gcs_health_cb(self, msg: ComponentHealth) -> None:
+        self._gcs_health_status = int(msg.status)
+        self._gcs_health_received_at = time.monotonic()
+
+    def _resolve_map_pose(self) -> Optional[Tuple[float, float, float]]:
+        tf_buf = getattr(self, "_tf_buffer", None)
+        if tf_buf is not None:
+            try:
+                tf_msg = tf_buf.lookup_transform(
+                    getattr(self, "_map_frame", "map"),
+                    getattr(self, "_footprint_frame", "base_footprint"),
+                    rclpy.time.Time(),
+                    timeout=Duration(seconds=0.01),
+                )
+                tr = tf_msg.transform.translation
+                if math.isfinite(tr.x) and math.isfinite(tr.y):
+                    pz = float(tr.z) if math.isfinite(tr.z) else 0.0
+                    return float(tr.x), float(tr.y), pz
+            except TransformException:
+                pass
+        if self._odom is not None:
+            p = self._odom.pose.pose.position
+            if math.isfinite(p.x) and math.isfinite(p.y):
+                pz = float(p.z) if math.isfinite(p.z) else 0.0
+                return float(p.x), float(p.y), pz
+        return None
+
+    def _record_home_pose_if_needed(self) -> None:
+        if getattr(self, "_home_pose", None) is not None:
+            return
+        pose = self._resolve_map_pose()
+        if pose is None:
+            return
+        self._home_pose = (float(pose[0]), float(pose[1]), float(pose[2]))
+        self._publish_home_pose()
+        self.get_logger().info(
+            f"Recorded home position in {getattr(self, '_map_frame', 'map')}: "
+            f"({self._home_pose[0]:.2f}, {self._home_pose[1]:.2f})"
+        )
+
+    def _publish_home_pose(self) -> None:
+        home = getattr(self, "_home_pose", None)
+        pub = getattr(self, "_home_pose_pub", None)
+        if home is None or pub is None:
+            return
+        msg = PoseStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = getattr(self, "_map_frame", "map")
+        msg.pose.position.x = home[0]
+        msg.pose.position.y = home[1]
+        msg.pose.position.z = home[2]
+        msg.pose.orientation.w = 1.0
+        pub.publish(msg)
+
+    def _frontiers_cb(self, msg: MarkerArray) -> None:
+        self._remaining_frontiers = sum(1 for m in msg.markers if m.action == Marker.ADD)
+
+    def _traj_cb(self, msg: NavPath) -> None:
+        pts = [
+            (float(ps.pose.position.x), float(ps.pose.position.y))
+            for ps in msg.poses
+            if math.isfinite(ps.pose.position.x) and math.isfinite(ps.pose.position.y)
+        ]
+        self._trajectory_point_count = len(pts)
+        self._trajectory_length_m = _compute_path_length_m(pts)
 
     def _flight_cb(self, msg: FlightState) -> None:
         self._flight_status = msg
@@ -455,6 +651,7 @@ class MissionManagerNode(Node):
         self._coverage_pct = 100.0 * float(known) / float(len(msg.data))
 
     def _survivors_cb(self, msg: SurvivorArray) -> None:
+        self._latest_survivors = list(msg.survivors)
         new_count = len(msg.survivors)
         if new_count > self._survivor_count:
             self._survivor_count = new_count
@@ -597,6 +794,10 @@ class MissionManagerNode(Node):
         return res
 
     def _cancel_active_nav(self) -> None:
+        active_seq = getattr(self, "_active_nav_seq", None)
+        canceled_set = getattr(self, "_intentionally_canceled_seqs", None)
+        if active_seq is not None and canceled_set is not None:
+            canceled_set.add(active_seq)
         if self._nav_goal_handle is not None:
             self._nav_goal_handle.cancel_goal_async()
             self._nav_goal_handle = None
@@ -619,16 +820,33 @@ class MissionManagerNode(Node):
             return
 
         if not response.success:
-            self._handle_takeoff_failure(response.message or "Takeoff command rejected")
+            self._handle_takeoff_failure(
+                response.message or "Takeoff command rejected", retryable=True
+            )
             return
         self._takeoff_accepted = True
         self.get_logger().info(
             f"Takeoff command accepted; waiting for altitude telemetry: {response.message}"
         )
 
-    def _handle_takeoff_failure(self, reason: str) -> None:
+    def _handle_takeoff_failure(self, reason: str, retryable: bool = False) -> None:
         if self._state != "TAKEOFF":
             self.get_logger().error(reason)
+            return
+        now_s = time.monotonic()
+        armed = self._flight_status is not None and self._flight_status.armed
+        retry_window = getattr(self, "_takeoff_arm_retry_window", 0.0)
+        if (
+            retryable
+            and not armed
+            and retry_window > 0.0
+            and (now_s - getattr(self, "_state_entered_at", now_s)) < retry_window
+        ):
+            self.get_logger().warning(
+                f"Arm/takeoff deferred ({reason}); retrying in 2.0s while FCU aligns."
+            )
+            self._takeoff_requested = False
+            self._takeoff_retry_at = now_s + 2.0
             return
         self.get_logger().error(reason)
         self._completion_reason = reason
@@ -929,6 +1147,25 @@ class MissionManagerNode(Node):
             if v < self._warn_v or pct < self._warn_pct:
                 self._cancel_active_nav()
                 self._transition("SAFE_COMPLETE", f"Low 6S LiPo RTL ({v:.2f}V / {pct:.0f}%)")
+                return
+
+        if not getattr(self, "_gcs_failsafe_triggered", False):
+            gcs_tripped, gcs_reason = _evaluate_gcs_comms_failsafe(
+                getattr(self, "_gcs_comms_failsafe_action", "NONE"),
+                getattr(self, "_gcs_health_status", None),
+                getattr(self, "_gcs_health_received_at", None),
+                time.monotonic(),
+                getattr(self, "_gcs_comms_timeout", 6.0),
+            )
+            if gcs_tripped:
+                self._gcs_failsafe_triggered = True
+                self._cancel_active_nav()
+                self.get_logger().error(f"GCS communication failsafe triggered: {gcs_reason}")
+                if getattr(self, "_gcs_comms_failsafe_action", "NONE") == "LAND":
+                    self._completion_reason = f"{gcs_reason}; landing in place"
+                    self._transition("LANDING", self._completion_reason)
+                elif self._state != "SAFE_COMPLETE":
+                    self._transition("SAFE_COMPLETE", f"{gcs_reason}; returning home")
 
     def _fsm_tick(self) -> None:
         self._check_failsafes()
@@ -953,9 +1190,14 @@ class MissionManagerNode(Node):
                     self._preflight_fault_reported = True
 
         elif self._state == "TAKEOFF":
+            self._record_home_pose_if_needed()
             if self._flight_started_at is None:
                 self._flight_started_at = now_s
-            if not self._takeoff_requested and self._takeoff_cli.service_is_ready():
+            if (
+                not self._takeoff_requested
+                and now_s >= getattr(self, "_takeoff_retry_at", 0.0)
+                and self._takeoff_cli.service_is_ready()
+            ):
                 req = ArmAndTakeoff.Request()
                 req.target_altitude_m = self._takeoff_alt
                 req.timeout_sec = self._takeoff_timeout
@@ -1020,6 +1262,24 @@ class MissionManagerNode(Node):
             elif self._survivor_count >= self._max_survivors:
                 self._cancel_active_nav()
                 self._transition("SAFE_COMPLETE", "Target survivor quota (6) reached")
+            elif (
+                getattr(self, "_initial_perception_pan", False)
+                and not getattr(self, "_initial_pan_done", False)
+                and not self._nav_inflight
+                and not self._frontier_inflight
+            ):
+                pose = self._resolve_map_pose()
+                if pose is not None and self._nav_client.server_is_ready():
+                    scan_pose = PoseStamped()
+                    scan_pose.header.stamp = self.get_clock().now().to_msg()
+                    scan_pose.header.frame_id = self._map_frame
+                    scan_pose.pose.position.x = pose[0]
+                    scan_pose.pose.position.y = pose[1]
+                    scan_pose.pose.position.z = self._takeoff_alt
+                    scan_pose.pose.orientation.w = 1.0
+                    if self._send_nav_goal(scan_pose, goal_label="INIT-SCAN"):
+                        self._initial_pan_seq = self._active_nav_seq
+                        self._initial_pan_done = True
             elif not self._nav_inflight and not self._frontier_inflight:
                 self._request_next_frontier()
 
@@ -1031,13 +1291,16 @@ class MissionManagerNode(Node):
                     self._transition("EXPLORING", "")
 
         elif self._state == "SAFE_COMPLETE":
+            self._publish_home_pose()
             if self._completion_mode == "RTL_AND_LAND" and not self._rtl_nav_sent:
-                dist_home = None
-                if self._odom is not None:
-                    dist_home = math.hypot(
-                        self._odom.pose.pose.position.x, self._odom.pose.pose.position.y
-                    )
-                if dist_home is not None and dist_home <= 0.6:
+                pose = self._resolve_map_pose()
+                home = getattr(self, "_home_pose", None) or (0.0, 0.0, 0.0)
+                dist_home = (
+                    _compute_distance_to_home(pose[0], pose[1], home[0], home[1])
+                    if pose is not None
+                    else None
+                )
+                if dist_home is not None and dist_home <= 0.55:
                     self._transition("LANDING", self._completion_reason or "Near home")
                 elif (now_s - self._state_entered_at) >= self._rtl_navigation_timeout:
                     reason = "Return-home navigation unavailable or timed out; landing in place"
@@ -1053,6 +1316,14 @@ class MissionManagerNode(Node):
                 self._transition("LANDING", self._completion_reason or "Landing in place")
             elif not self._nav_inflight and self._rtl_nav_sent:
                 self._transition("LANDING", self._completion_reason or "Returned home")
+            elif (
+                self._rtl_nav_sent
+                and (now_s - self._state_entered_at) >= max(self._rtl_navigation_timeout, 95.0)
+            ):
+                self._cancel_active_nav()
+                reason = "Return-home execution exceeded maximum duration; landing in place"
+                self.get_logger().error(reason)
+                self._transition("LANDING", self._completion_reason or reason)
 
         elif self._state == "FLIGHT_SAFETY_UNCONFIRMED":
             status = self._flight_status
@@ -1168,7 +1439,6 @@ class MissionManagerNode(Node):
                     if self._mission_outcome == "FAILED":
                         self._transition("FAILED", self._completion_reason)
                     else:
-                        self._finalize_mission()
                         self._transition(
                             "COMPLETED", self._completion_reason or "Landing confirmed"
                         )
@@ -1186,12 +1456,20 @@ class MissionManagerNode(Node):
         self._publish_status()
 
     def _request_next_frontier(self) -> None:
-        if not self._frontier_cli.service_is_ready() or self._odom is None:
+        pose = self._resolve_map_pose()
+        if not self._frontier_cli.service_is_ready() or pose is None:
             return
         self._frontier_inflight = True
         req = GetNextFrontier.Request()
-        req.current_pose.header = self._odom.header
-        req.current_pose.pose = self._odom.pose.pose
+        req.current_pose.header.stamp = self.get_clock().now().to_msg()
+        req.current_pose.header.frame_id = self._map_frame
+        req.current_pose.pose.position.x = pose[0]
+        req.current_pose.pose.position.y = pose[1]
+        req.current_pose.pose.position.z = pose[2]
+        if self._odom is not None:
+            req.current_pose.pose.orientation = self._odom.pose.pose.orientation
+        else:
+            req.current_pose.pose.orientation.w = 1.0
         req.blacklist = list(self._blacklist)
         fut = self._frontier_cli.call_async(req)
         fut.add_done_callback(self._on_frontier_response)
@@ -1211,11 +1489,16 @@ class MissionManagerNode(Node):
         elif res.area_exhausted:
             self._transition("SAFE_COMPLETE", "Search area exhausted")
 
-    def _send_nav_goal(self, pose: PoseStamped, is_rtl: bool = False) -> bool:
+    def _send_nav_goal(
+        self, pose: PoseStamped, is_rtl: bool = False, goal_label: Optional[str] = None
+    ) -> bool:
         if not self._nav_client.server_is_ready():
             return False
         self._goal_seq += 1
-        self._active_goal_id = "HOME" if is_rtl else f"GOAL-{self._goal_seq:03d}"
+        self._nav_goal_seq += 1
+        seq = self._nav_goal_seq
+        self._active_nav_seq = seq
+        self._active_goal_id = goal_label or ("HOME" if is_rtl else f"GOAL-{self._goal_seq:03d}")
         goal = NavigateTo.Goal()
         goal.target_pose = pose
         goal.goal_tolerance_m = 0.40
@@ -1229,18 +1512,25 @@ class MissionManagerNode(Node):
             self.get_logger().error(f"Could not send navigation goal: {exc}")
             return False
         send_fut.add_done_callback(
-            lambda f: self._on_nav_goal_response(f, pose.pose.position, is_rtl)
+            lambda f: self._on_nav_goal_response(f, pose.pose.position, is_rtl, seq)
         )
         return True
 
     def _send_home_nav_goal(self) -> bool:
+        home_xy = getattr(self, "_home_pose", None) or (0.0, 0.0, 0.0)
         home = PoseStamped()
         home.header.stamp = self.get_clock().now().to_msg()
-        home.header.frame_id = "map"
+        home.header.frame_id = self._map_frame
+        home.pose.position.x = home_xy[0]
+        home.pose.position.y = home_xy[1]
+        home.pose.position.z = self._takeoff_alt
         home.pose.orientation.w = 1.0
+        self._publish_home_pose()
         return self._send_nav_goal(home, is_rtl=True)
 
-    def _on_nav_goal_response(self, fut, target_pt: Point, is_rtl: bool) -> None:
+    def _on_nav_goal_response(self, fut, target_pt: Point, is_rtl: bool, goal_seq: int) -> None:
+        if goal_seq != getattr(self, "_active_nav_seq", goal_seq):
+            return
         try:
             handle = fut.result()
         except Exception as exc:  # noqa: BLE001
@@ -1267,16 +1557,26 @@ class MissionManagerNode(Node):
             self._rtl_nav_sent = True
         self._nav_goal_handle = handle
         res_fut = handle.get_result_async()
-        res_fut.add_done_callback(lambda rf: self._on_nav_result(rf, target_pt, is_rtl))
+        res_fut.add_done_callback(
+            lambda rf: self._on_nav_result(rf, target_pt, is_rtl, goal_seq)
+        )
 
-    def _on_nav_result(self, fut, target_pt: Point, is_rtl: bool) -> None:
-        self._nav_inflight = False
-        self._nav_goal_handle = None
+    def _on_nav_result(self, fut, target_pt: Point, is_rtl: bool, goal_seq: int) -> None:
+        is_current = goal_seq == getattr(self, "_active_nav_seq", goal_seq)
+        if is_current:
+            self._nav_inflight = False
+            self._nav_goal_handle = None
+        canceled_set = getattr(self, "_intentionally_canceled_seqs", set())
+        if goal_seq in canceled_set:
+            canceled_set.discard(goal_seq)
+            return
         try:
             wrapped = fut.result()
             nav_success = bool(wrapped.result.success)
-            if not nav_success and not is_rtl:
+            if not nav_success and not is_rtl and goal_seq != getattr(self, "_initial_pan_seq", None):
                 self._blacklist.append(target_pt)
+            elif nav_success and not is_rtl and goal_seq != getattr(self, "_initial_pan_seq", None):
+                self._frontiers_visited += 1
         except Exception as exc:  # noqa: BLE001
             nav_success = False
             self.get_logger().error(f"Navigation result failed: {exc}")
@@ -1288,14 +1588,31 @@ class MissionManagerNode(Node):
             )
             self._transition("LANDING", self._completion_reason or reason)
 
+    def _on_save_map_response(self, fut) -> None:
+        try:
+            res = fut.result()
+        except Exception:  # noqa: BLE001
+            return
+        if res.success and res.file_path:
+            self._saved_map_path = str(res.file_path)
+            if self._saved_summary_payload is not None and self._summary_file_path is not None:
+                self._saved_summary_payload["map_file"] = self._saved_map_path
+                serialized = json.dumps(self._saved_summary_payload, indent=2)
+                self._summary_file_path.write_text(serialized, encoding="utf-8")
+                pub = getattr(self, "_summary_pub", None)
+                if pub is not None:
+                    pub.publish(String(data=serialized))
+
     def _finalize_mission(self) -> None:
         if self._summary_saved:
             return
         self._summary_saved = True
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         if self._save_map_cli.service_is_ready():
             req = SaveMap.Request()
-            req.map_name = f"nidar_final_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            self._save_map_cli.call_async(req)
+            req.map_name = f"nidar_final_{ts}"
+            save_fut = self._save_map_cli.call_async(req)
+            save_fut.add_done_callback(self._on_save_map_response)
 
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         elapsed = (
@@ -1303,6 +1620,25 @@ class MissionManagerNode(Node):
             if self._flight_started_at is not None
             else 0.0
         )
+        home = getattr(self, "_home_pose", None) or (0.0, 0.0, 0.0)
+        pose = self._resolve_map_pose()
+        final_pose = pose if pose is not None else home
+        dist_home = _compute_distance_to_home(final_pose[0], final_pose[1], home[0], home[1])
+
+        survivors_report = [
+            {
+                "survivor_id": s.survivor_id,
+                "x": round(float(s.map_position.x), 3),
+                "y": round(float(s.map_position.y), 3),
+                "z": round(float(s.map_position.z), 3),
+                "confidence": round(float(s.confidence), 3),
+                "thermal_confirmed": bool(s.thermal_confirmed),
+                "peak_temp_c": round(float(s.peak_temp_c), 2),
+                "observation_count": int(s.observation_count),
+            }
+            for s in getattr(self, "_latest_survivors", [])
+        ]
+
         summary = {
             "completed_at": datetime.now().isoformat(),
             "mission_outcome": self._mission_outcome,
@@ -1312,9 +1648,70 @@ class MissionManagerNode(Node):
             "max_survivors": self._max_survivors,
             "elapsed_sec": round(elapsed, 2),
             "coverage_percent": round(self._coverage_pct, 2),
+            "home_position": {
+                "frame_id": getattr(self, "_map_frame", "map"),
+                "x": round(home[0], 3),
+                "y": round(home[1], 3),
+                "z": round(home[2], 3),
+            },
+            "final_pose": {
+                "frame_id": getattr(self, "_map_frame", "map"),
+                "x": round(final_pose[0], 3),
+                "y": round(final_pose[1], 3),
+                "z": round(final_pose[2], 3),
+            },
+            "distance_to_home_m": round(dist_home, 3),
+            "exploration": {
+                "coverage_percent": round(self._coverage_pct, 2),
+                "frontiers_visited": int(getattr(self, "_frontiers_visited", 0)),
+                "remaining_frontiers": int(getattr(self, "_remaining_frontiers", 0)),
+            },
+            "trajectory": {
+                "point_count": int(getattr(self, "_trajectory_point_count", 0)),
+                "total_length_m": round(float(getattr(self, "_trajectory_length_m", 0.0)), 3),
+            },
+            "map_file": getattr(self, "_saved_map_path", ""),
+            "survivors": survivors_report,
+            "events": list(getattr(self, "_events", [])),
         }
-        out = self._logs_dir / f"mission_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        self._saved_summary_payload = summary
+        out = self._logs_dir / f"mission_summary_{ts}.json"
+        self._summary_file_path = out
+        serialized = json.dumps(summary, indent=2)
+        out.write_text(serialized, encoding="utf-8")
+
+        csv_out = self._logs_dir / f"mission_survivors_{ts}.csv"
+        with csv_out.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    "survivor_id",
+                    "x_m",
+                    "y_m",
+                    "z_m",
+                    "confidence",
+                    "thermal_confirmed",
+                    "peak_temp_c",
+                    "observation_count",
+                ]
+            )
+            for s in survivors_report:
+                writer.writerow(
+                    [
+                        s["survivor_id"],
+                        s["x"],
+                        s["y"],
+                        s["z"],
+                        s["confidence"],
+                        s["thermal_confirmed"],
+                        s["peak_temp_c"],
+                        s["observation_count"],
+                    ]
+                )
+
+        pub = getattr(self, "_summary_pub", None)
+        if pub is not None:
+            pub.publish(String(data=serialized))
         self.get_logger().info(f"Mission finalized: {summary}")
 
     def _publish_status(self) -> None:

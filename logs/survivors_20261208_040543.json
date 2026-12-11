@@ -1,0 +1,12 @@
+[
+  {
+    "survivor_id": "SURV-001",
+    "x": 2.262,
+    "y": -1.76,
+    "z": 0.0,
+    "confidence": 0.91,
+    "thermal_confirmed": false,
+    "peak_temp_c": 0.0,
+    "observations": 29267
+  }
+]

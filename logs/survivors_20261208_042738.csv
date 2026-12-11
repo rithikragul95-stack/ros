@@ -1,0 +1,2 @@
+survivor_id,x,y,z,confidence,thermal_confirmed,peak_temp_c,observations
+SURV-001,2.262,-1.76,0.0,0.91,False,0.0,160044

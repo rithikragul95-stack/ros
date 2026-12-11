@@ -2,11 +2,6 @@
 <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
     <transport_descriptors>
         <transport_descriptor>
-            <transport_id>nidar_shm</transport_id>
-            <type>SHM</type>
-            <segment_size>8388608</segment_size>
-        </transport_descriptor>
-        <transport_descriptor>
             <transport_id>nidar_udpv4</transport_id>
             <type>UDPv4</type>
             <sendBufferSize>4194304</sendBufferSize>
@@ -16,7 +11,6 @@
     <participant profile_name="nidar_default_participant" is_default_profile="true">
         <rtps>
             <userTransports>
-                <transport_id>nidar_shm</transport_id>
                 <transport_id>nidar_udpv4</transport_id>
             </userTransports>
             <useBuiltinTransports>false</useBuiltinTransports>

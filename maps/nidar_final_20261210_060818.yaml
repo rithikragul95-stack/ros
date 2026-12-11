@@ -1,0 +1,7 @@
+image: nidar_final_20261210_060818.pgm
+mode: trinary
+resolution: 0.05000000074505806
+origin: [-6.030684966947546, -5.028559418452955, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.25

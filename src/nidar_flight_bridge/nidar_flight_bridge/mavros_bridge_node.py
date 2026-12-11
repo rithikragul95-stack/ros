@@ -737,10 +737,21 @@ class MavrosBridgeNode(Node):
             or not HAS_MAVROS_MSGS
             or stream_cli is None
             or not self._fcu_connected()
-            or getattr(self, "_stream_rate_configured", False)
-            or getattr(self, "_stream_rate_inflight", False)
         ):
             return
+        now_wall = time.monotonic()
+        if getattr(self, "_stream_rate_inflight", False):
+            started_at = getattr(self, "_stream_rate_requested_at", 0.0)
+            if now_wall - started_at < 5.0:
+                return
+            self._stream_rate_inflight = False
+        if getattr(self, "_stream_rate_configured", False):
+            if self._battery_is_fresh() and self._yaw_is_fresh():
+                return
+            last_req = getattr(self, "_stream_rate_requested_at", 0.0)
+            if now_wall - last_req < 3.0:
+                return
+            self._stream_rate_configured = False
         if not stream_cli.service_is_ready():
             return
         req = StreamRate.Request()
@@ -753,6 +764,7 @@ class MavrosBridgeNode(Node):
             self.get_logger().warning(f"Could not request FCU MAVLink stream rate: {exc}")
             return
         self._stream_rate_inflight = True
+        self._stream_rate_requested_at = now_wall
         future.add_done_callback(self._on_stream_rate_response)
 
     def _on_stream_rate_response(self, future) -> None:

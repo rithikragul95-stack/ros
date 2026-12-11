@@ -1,0 +1,42 @@
+{
+  "completed_at": "2026-12-10T06:08:18.569118",
+  "mission_outcome": "FAILED",
+  "flight_safety_state": "UNKNOWN",
+  "reason": "Initialization health timeout",
+  "survivors_found": 0,
+  "max_survivors": 6,
+  "elapsed_sec": 0.0,
+  "coverage_percent": 10.1,
+  "home_position": {
+    "frame_id": "map",
+    "x": 0.0,
+    "y": 0.0,
+    "z": 0.0
+  },
+  "final_pose": {
+    "frame_id": "map",
+    "x": -0.001,
+    "y": -0.002,
+    "z": 0.0
+  },
+  "distance_to_home_m": 0.002,
+  "exploration": {
+    "coverage_percent": 10.1,
+    "frontiers_visited": 0,
+    "remaining_frontiers": 0
+  },
+  "trajectory": {
+    "point_count": 0,
+    "total_length_m": 0.0
+  },
+  "map_file": "maps/nidar_final_20261210_060818.yaml",
+  "survivors": [],
+  "events": [
+    {
+      "elapsed_sec": 0.0,
+      "from_state": "INIT",
+      "to_state": "FAILED",
+      "reason": "Initialization health timeout"
+    }
+  ]
+}

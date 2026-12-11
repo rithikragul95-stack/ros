@@ -1,0 +1,10 @@
+{
+  "completed_at": "2026-12-08T05:17:07.840304",
+  "mission_outcome": "ACTIVE",
+  "flight_safety_state": "LANDED",
+  "reason": "Operator START",
+  "survivors_found": 1,
+  "max_survivors": 6,
+  "elapsed_sec": 6.0,
+  "coverage_percent": 10.43
+}

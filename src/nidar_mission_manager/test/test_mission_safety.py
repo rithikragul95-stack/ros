@@ -1,11 +1,18 @@
 """Safety predicate and evidence-state tests for the mission manager."""
 
+import json
+import math
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
+from nidar_interfaces.msg import ComponentHealth
 from nidar_interfaces.srv import LandOrRtl, MissionCommand
 from nidar_mission_manager.mission_manager_node import (
     MissionManagerNode,
+    _compute_distance_to_home,
+    _compute_path_length_m,
+    _evaluate_gcs_comms_failsafe,
     _landing_completion_ready,
     _landing_contact_evidence,
     _flight_status_is_fresh,
@@ -285,3 +292,105 @@ def test_safety_recovery_inspects_fcu_before_bounded_action():
     )
     assert _safety_recovery_action(True, True, True, "GUIDED", True, 1, 3) == "WAIT"
     assert _safety_recovery_action(True, True, True, "GUIDED", False, 3, 3) == "WAIT"
+
+
+def test_home_distance_and_path_length_helpers():
+    assert math.isclose(_compute_distance_to_home(3.0, 4.0, 0.0, 0.0), 5.0, rel_tol=1e-6)
+    assert math.isinf(_compute_distance_to_home(math.nan, 0.0, 0.0, 0.0))
+    assert math.isclose(_compute_path_length_m([(0.0, 0.0), (3.0, 0.0), (3.0, 4.0)]), 7.0, rel_tol=1e-6)
+
+
+def test_gcs_comms_failsafe_evaluation():
+    now_s = 100.0
+    assert _evaluate_gcs_comms_failsafe("NONE", ComponentHealth.ERROR, 10.0, now_s, 5.0) == (
+        False,
+        "",
+    )
+    assert _evaluate_gcs_comms_failsafe("RETURN_HOME", ComponentHealth.OK, 98.0, now_s, 5.0) == (
+        False,
+        "",
+    )
+    tripped_stale, reason_stale = _evaluate_gcs_comms_failsafe(
+        "RETURN_HOME", ComponentHealth.OK, 90.0, now_s, 5.0
+    )
+    assert tripped_stale and "timed out" in reason_stale
+    tripped_err, reason_err = _evaluate_gcs_comms_failsafe(
+        "LAND", ComponentHealth.ERROR, 99.0, now_s, 5.0
+    )
+    assert tripped_err and "ERROR" in reason_err
+
+
+def test_intentional_nav_cancel_does_not_blacklist_target():
+    manager = MissionManagerNode.__new__(MissionManagerNode)
+    manager._nav_inflight = True
+    manager._nav_goal_handle = SimpleNamespace(cancel_goal_async=lambda: None)
+    manager._active_nav_seq = 4
+    manager._intentionally_canceled_seqs = set()
+    manager._blacklist = []
+    manager._frontiers_visited = 0
+    manager._initial_pan_seq = None
+    manager._state = "EXPLORING"
+    manager.get_logger = lambda: SimpleNamespace(info=lambda _m: None, error=lambda _m: None)
+
+    MissionManagerNode._cancel_active_nav(manager)
+    assert not manager._nav_inflight
+    assert 4 in manager._intentionally_canceled_seqs
+
+    target = SimpleNamespace(x=2.5, y=3.0)
+    stale_future = SimpleNamespace(result=lambda: SimpleNamespace(result=SimpleNamespace(success=False)))
+    MissionManagerNode._on_nav_result(manager, stale_future, target, False, 4)
+    assert manager._blacklist == []
+
+
+def test_finalize_mission_writes_complete_json_and_csv_report(tmp_path: Path):
+    manager = MissionManagerNode.__new__(MissionManagerNode)
+    manager._summary_saved = False
+    manager._save_map_cli = SimpleNamespace(service_is_ready=lambda: False)
+    manager._logs_dir = tmp_path
+    manager._flight_started_at = time.monotonic() - 42.0
+    manager._mission_outcome = "COMPLETED"
+    manager._flight_safety_state = "LANDED"
+    manager._completion_reason = "All 6 survivors recorded"
+    manager._home_pose = (0.05, -0.02, 0.1)
+    manager._odom = SimpleNamespace(
+        pose=SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=0.10, y=0.01, z=0.08)))
+    )
+    manager._tf_buffer = None
+    manager._map_frame = "map"
+    manager._survivor_count = 1
+    manager._max_survivors = 6
+    manager._coverage_pct = 78.5
+    manager._frontiers_visited = 5
+    manager._remaining_frontiers = 0
+    manager._trajectory_point_count = 180
+    manager._trajectory_length_m = 24.5
+    manager._saved_map_path = ""
+    manager._latest_survivors = [
+        SimpleNamespace(
+            survivor_id="SURV-001",
+            map_position=SimpleNamespace(x=0.82, y=3.61, z=0.5),
+            confidence=0.95,
+            thermal_confirmed=True,
+            peak_temp_c=37.4,
+            observation_count=42,
+        )
+    ]
+    manager._events = [{"elapsed_sec": 0.0, "from_state": "READY", "to_state": "TAKEOFF", "reason": "START"}]
+    published = []
+    manager._summary_pub = SimpleNamespace(publish=lambda msg: published.append(msg.data))
+    manager.get_logger = lambda: SimpleNamespace(info=lambda _m: None)
+
+    MissionManagerNode._finalize_mission(manager)
+
+    json_files = list(tmp_path.glob("mission_summary_*.json"))
+    csv_files = list(tmp_path.glob("mission_survivors_*.csv"))
+    assert len(json_files) == 1
+    assert len(csv_files) == 1
+    report = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert report["mission_outcome"] == "COMPLETED"
+    assert report["home_position"]["x"] == 0.05
+    assert report["exploration"]["frontiers_visited"] == 5
+    assert report["trajectory"]["total_length_m"] == 24.5
+    assert report["survivors"][0]["survivor_id"] == "SURV-001"
+    assert len(published) == 1
+    assert "SURV-001" in csv_files[0].read_text(encoding="utf-8")
